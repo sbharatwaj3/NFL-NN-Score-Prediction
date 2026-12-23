@@ -15,7 +15,7 @@
 - Splits are chronological, never random.
 
 ## Standard join keys
-`season`, `week`, `game_id`, `team` — `team` always uses standardized 3-letter codes. Normalize with `TEAM_MAP` in `src/data/constants.py` (`OAK -> LV`, `SD -> LAC`, `STL -> LA`) before any join. Key names are exported as constants (`SEASON`, `WEEK`, `GAME_ID`, `TEAM`, `JOIN_KEYS`).
+`season`, `week`, `game_id`, `team` — `team` always uses standardized 3-letter codes. Normalize with `TEAM_MAP` in `src/data/constants.py` (`OAK -> LV`, `SD -> LAC`, `STL -> LA`, plus `WSH` and the 2015 roster codes `ARZ`, `BLT`, `CLV`, `HST`, `SL`) before any join. Key names are exported as constants (`SEASON`, `WEEK`, `GAME_ID`, `TEAM`, `JOIN_KEYS`).
 
 ## Git workflow (two people, parallel)
 - `main` is the integration branch; keep it working.
