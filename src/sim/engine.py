@@ -214,6 +214,8 @@ class SeasonSimulator:
             else:
                 away_score += 3
         game.home_score, game.away_score = home_score, away_score
+        self.predictor.record_result(
+            home, away, game.context, home_score, away_score)
 
         for team, scored, allowed in ((home, home_score, away_score),
                                       (away, away_score, home_score)):
