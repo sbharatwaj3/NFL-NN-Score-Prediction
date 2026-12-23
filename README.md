@@ -142,6 +142,19 @@ does and does not support.
 - The tiers are hand-assigned; `data/org_archetypes_sources.md` gives the
   reasoning and marks what is unverified.
 
+## Watch a season in the terminal
+
+A Retro Bowl style show of the simulator, after steps 1 to 8. It is a prototype,
+runs on Windows only and needs a window of at least 80x24.
+
+```powershell
+.venv\Scripts\python spikes/season_show.py
+```
+
+Scores, injuries, trades and standings come from the simulator. The plays on the
+field, the game clock and the names of drafted players are made up. Add a number,
+such as `7`, to replay the same league. The keys are listed on screen.
+
 ## Troubleshooting
 
 - **Tests fail with `FileNotFoundError`:** run steps 1 to 8 first.
