@@ -73,6 +73,33 @@ def test_clean_weather_fills_indoor_and_outdoor_gaps():
     assert out.loc["g1", "is_playoff"] == 0
 
 
+@pytest.mark.parametrize("report, temp, wind", [
+    ("Sunny Temp: 36\ufffd F, Humidity: 28%, Wind: WNW 18 mph", 36, 18),
+    ("Windy Temp: -6\ufffd F, Humidity: 38%, Wind: 10 WSW mph", -6, 10),
+    ("Cloudy Temp: 35\ufffd F, Humidity: 58%, Wind: Calm mph", 35, 0),
+    ("Clear Temp: 60\ufffd F, Humidity: 32%, Wind: nw 4mph mph", 60, 4),
+    # Sustained speed, not the gusts.
+    ("Rain Temp: 43\ufffd F, Humidity: 97%, Wind: NNW 10-20 mph", 43, 10),
+    ("Sunny Temp: 76\ufffd F, Humidity: 19%, Wind: SouthEast 6G15 mph", 76, 6),
+    # A dropped decimal point: nobody plays in 71 mph wind.
+    ("Cloudy Temp: 43\ufffd F, Humidity: 56%, Wind: From SSE 71 mph", 43, 7.1),
+    # Nothing usable in the report: keep the schedule's numbers.
+    ("N/A Temp: Humidity: Wind: mph", 50, 9),
+    (None, 50, 9),
+])
+def test_game_report_overrides_schedule_weather(report, temp, wind):
+    games = pd.DataFrame({"game_id": ["g1"], "temp": [50.0], "wind": [9.0]})
+    pbp = pd.DataFrame({"game_id": ["g1", "g1"], "weather": [report, report]})
+    out = ce.use_game_reports(games, pbp).iloc[0]
+    assert (out["temp"], out["wind"]) == (temp, pytest.approx(wind))
+
+
+def test_impossible_schedule_wind_is_corrected_without_a_report():
+    games = pd.DataFrame({"game_id": ["g1"], "temp": [52.0], "wind": [44.0]})
+    pbp = pd.DataFrame({"game_id": ["g1"], "weather": [None]})
+    assert ce.use_game_reports(games, pbp)["wind"].iloc[0] == pytest.approx(4.4)
+
+
 def test_weather_imputation_ignores_later_games():
     games = games_frame([
         ("g1", 2020, 1, "2020-09-06", "REG", "A", "B", 1, 0, "outdoors", "S1", 60, 4),
@@ -287,6 +314,7 @@ def test_changing_later_games_never_changes_earlier_features(data):
     plays = pbp["game_id"].isin(schedules.loc[later, "game_id"])
     pbp.loc[plays, "epa"] += 1.0
     pbp.loc[plays, "interception"] = 1.0
+    pbp.loc[plays, "weather"] = "Temp: 99 F, Humidity: 10%, Wind: N 39 mph"
 
     changed = ce.build_dataset(schedules, pbp, warmup_schedules, warmup_pbp)
 
@@ -314,11 +342,23 @@ def test_key_integrity(data, raw_schedules):
 
 def test_range_sanity(data):
     assert data["temp"].between(-20, 120).all()
-    assert (data["wind"] >= 0).all()
+    assert data["wind"].between(0, ce.MAX_WIND).all()
     assert data["home_games_played"].between(0, 21).all()
     assert data["away_games_played"].between(0, 21).all()
     assert (data["home_score"] >= 0).all()
     assert (data["away_score"] >= 0).all()
+
+
+def test_known_weather(data):
+    """Two typos and three wrong or absent numbers, checked against an archive."""
+    games = data.set_index("game_id")
+    for game_id, temp, wind in [
+            ("2016_13_NYG_PIT", 43, 7.1), ("2023_13_SF_PHI", 52, 4.4),
+            ("2022_11_CAR_BAL", 36, 18), ("2022_13_DEN_BAL", 43, 3),
+            ("2021_13_NE_BUF", 36, 27)]:  # the last one really was that windy
+        assert games.loc[game_id, "temp"] == temp
+        assert games.loc[game_id, "wind"] == pytest.approx(wind)
+    assert data["weather_imputed"].sum() < 10
 
 
 def test_no_same_game_outcome_columns(data):

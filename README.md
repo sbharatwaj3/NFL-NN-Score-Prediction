@@ -112,13 +112,26 @@ sim = SeasonSimulator(league, rng, events=EmpiricalEventEngine.from_file())
 [The assumption audit](docs/phase2_assumption_audit.md) records what the data
 does and does not support.
 
-**9. Print the player-ID audit** for the simulator (optional):
+**9. Prepare the neural network data.** The first command adds each game's actual
+box score (`nn_master_games.parquet`); the second builds the scaled sequences
+(`nn_splits.pt`, `nn_scalers.joblib` and `nn_schema.json`, which lists every
+column and size):
+
+```powershell
+.venv\Scripts\python src/model/extract_targets.py
+```
+
+```powershell
+.venv\Scripts\python src/model/prepare_nn_data.py
+```
+
+**10. Print the player-ID audit** for the simulator (optional):
 
 ```powershell
 .venv\Scripts\python src/data/audit_sim_keys.py
 ```
 
-**10. Verify everything.** All tests should pass:
+**11. Verify everything.** All tests should pass:
 
 ```powershell
 .venv\Scripts\python -m pytest -v
@@ -129,6 +142,9 @@ does and does not support.
 - `home_*` and `away_*` columns describe each team **before** kickoff.
 - `home_score` and `away_score` are the prediction targets.
 - `def_*` stats are what a team allowed, so lower `def_epa` is better.
+- `temp` and `wind` come from the written game report when it has them, else from
+  the schedule. Outdoor games with neither get a typical earlier value and
+  `weather_imputed = 1`.
 - `game_id` keeps nflverse's original codes (for example `2015_01_CIN_OAK`);
   the team columns use current codes.
 
@@ -141,6 +157,24 @@ does and does not support.
   `data/org_history_pre2015.csv`; some are marked `unverified`.
 - The tiers are hand-assigned; `data/org_archetypes_sources.md` gives the
   reasoning and marks what is unverified.
+
+## Loading the training data
+
+```python
+from src.model.dataset import get_dataloaders, inverse_transform_predictions
+
+train_loader, val_loader, test_loader, scalers, schema = get_dataloaders(
+    batch_size=64, seq_len=8)
+```
+
+- Each batch is a dict: `home_seq`, `away_seq`, `context`, the scaled targets
+  `y_score` and `y_box`, their unscaled `*_raw` versions, and `game_id`.
+- Sequences run oldest to newest. Teams with fewer than `seq_len` earlier games
+  have all-zero steps on the left.
+- `inverse_transform_predictions(y_score, y_box, scalers)` turns model outputs
+  back into points, yards, touchdowns and turnovers.
+- In `nn_master_games.parquet`, the box-score and `*_post_*` columns describe the
+  game itself, so use them only as history for later games.
 
 ## Watch a season in the terminal
 
@@ -157,6 +191,6 @@ such as `7`, to replay the same league. The keys are listed on screen.
 
 ## Troubleshooting
 
-- **Tests fail with `FileNotFoundError`:** run steps 1 to 8 first.
+- **Tests fail with `FileNotFoundError`:** run steps 1 to 9 first.
 - **`ModuleNotFoundError`:** use the `.venv` Python shown above, not your system
   Python.
