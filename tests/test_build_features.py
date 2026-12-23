@@ -35,10 +35,16 @@ ROOKIES = pd.DataFrame([
      **{c: season - 2000 + (team == "KC") for c in bf.ROOKIE_FEATURES}}
     for team in ("KC", "LV") for season in (2019, 2020)
 ])
+LINEUPS = pd.DataFrame([
+    {"game_id": game, "team": team,
+     **{c: value / 10 for c in bf.ROSTER_FEATURES}}
+    for value, (game, team) in enumerate(
+        (g, t) for g in ONFIELD["game_id"] for t in ("KC", "LV"))
+])
 
 
 def join(h2h=H2H, archetypes=ARCHETYPES):
-    return bf.build_features(ONFIELD, h2h, archetypes, STAFF, ROOKIES)
+    return bf.build_features(ONFIELD, h2h, archetypes, STAFF, ROOKIES, LINEUPS)
 
 
 def test_features_follow_the_team_season_and_game():
@@ -46,6 +52,8 @@ def test_features_follow_the_team_season_and_game():
     # First game: LV at home (staff row 1), KC away (row 0).
     assert out["home_gm_games"].tolist() == [1, 2]
     assert out["away_gm_games"].tolist() == [0, 3]
+    assert out["home_qb_out"].tolist() == [0.1, 0.2]
+    assert out["away_off_missing"].tolist() == [0.0, 0.3]
     assert out["home_rookie_picks"].tolist() == [19, 21]
     assert out["home_owner_meddling_tier"].tolist() == [2, 1]
     assert out["away_owner_meddling_tier"].tolist() == [1, 3]

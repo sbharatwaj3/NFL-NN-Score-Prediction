@@ -1,10 +1,11 @@
-"""Join the coach, staff and rookie features onto the on-field dataset.
+"""Join the coach, staff, rookie and roster features onto the on-field dataset.
 
 One row per completed game, keyed on ``game_id``. Values are NOT scaled: fit
 any scaler on the training split only, at modelling time.
 
 Usage (from the repo root, after clean_and_engineer.py, coach_h2h.py,
-staff_history.py and rookie_impact.py):
+staff_history.py, rookie_impact.py and
+roster_strength.py):
     python src/data/build_features.py
 """
 
@@ -24,6 +25,7 @@ H2H = ROOT / "data" / "processed" / "coach_h2h_features.parquet"
 ARCHETYPES = ROOT / "data" / "org_archetypes.csv"
 STAFF = ROOT / "data" / "processed" / "staff_history.parquet"
 ROOKIES = ROOT / "data" / "processed" / "rookie_team_class.parquet"
+ROSTERS = ROOT / "data" / "processed" / "roster_strength.parquet"
 OUTPUT = ROOT / "data" / "processed" / "team_week_features.parquet"
 
 H2H_FEATURES = {
@@ -41,6 +43,7 @@ STAFF_FEATURES = [
     "owner_tenure_seasons", "owner_games", "owner_win_pct",
 ]
 ROOKIE_FEATURES = ["rookie_picks", "rookie_proj_snaps", "rookie_proj_starters"]
+ROSTER_FEATURES = ["qb_out", "qb_delta", "off_missing", "def_missing"]
 TARGET_COLUMNS = ["home_score", "away_score"]
 
 
@@ -54,7 +57,8 @@ def tiers_by_season(archetypes: pd.DataFrame) -> pd.DataFrame:
     return rows[[TEAM, SEASON, *TIERS]]
 
 
-def build_features(onfield, h2h, archetypes, staff, rookies) -> pd.DataFrame:
+def build_features(onfield, h2h, archetypes, staff, rookies,
+                   lineups) -> pd.DataFrame:
     """Return ``onfield`` with the new columns added; inputs unchanged."""
     # The team columns come along in the join so a mismatch cannot pass silently.
     keys = [GAME_ID, "home_team", "away_team"]
@@ -70,11 +74,12 @@ def build_features(onfield, h2h, archetypes, staff, rookies) -> pd.DataFrame:
             renamed, on=[f"{side}_team", SEASON], how="left",
             validate="many_to_one")
 
-        renamed = staff[[GAME_ID, TEAM, *STAFF_FEATURES]].rename(columns={
-            TEAM: f"{side}_team", **{c: f"{side}_{c}" for c in STAFF_FEATURES}})
-        dataset = dataset.merge(
-            renamed, on=[GAME_ID, f"{side}_team"], how="left",
-            validate="one_to_one")
+        for table, names in ((staff, STAFF_FEATURES), (lineups, ROSTER_FEATURES)):
+            renamed = table[[GAME_ID, TEAM, *names]].rename(columns={
+                TEAM: f"{side}_team", **{c: f"{side}_{c}" for c in names}})
+            dataset = dataset.merge(
+                renamed, on=[GAME_ID, f"{side}_team"], how="left",
+                validate="one_to_one")
 
         renamed = rookies[[TEAM, SEASON, *ROOKIE_FEATURES]].rename(columns={
             TEAM: f"{side}_team",
@@ -85,7 +90,7 @@ def build_features(onfield, h2h, archetypes, staff, rookies) -> pd.DataFrame:
 
     added = [*H2H_FEATURES.values(), *(
         f"{side}_{c}" for side in ("home", "away")
-        for c in TIERS + STAFF_FEATURES + ROOKIE_FEATURES)]
+        for c in TIERS + STAFF_FEATURES + ROSTER_FEATURES + ROOKIE_FEATURES)]
     missing = [c for c in added if dataset[c].isna().any()]
     if missing:
         games = dataset.loc[dataset[missing].isna().any(axis=1), GAME_ID]
@@ -102,7 +107,8 @@ def build_features(onfield, h2h, archetypes, staff, rookies) -> pd.DataFrame:
 def main():
     dataset = build_features(
         pd.read_parquet(ONFIELD), pd.read_parquet(H2H), pd.read_csv(ARCHETYPES),
-        pd.read_parquet(STAFF), pd.read_parquet(ROOKIES))
+        pd.read_parquet(STAFF), pd.read_parquet(ROOKIES),
+        pd.read_parquet(ROSTERS))
     dataset.to_parquet(OUTPUT, index=False)
     print(f"{len(dataset):,} games x {dataset.shape[1]} columns -> {OUTPUT}")
 

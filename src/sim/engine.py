@@ -21,10 +21,13 @@ QUESTIONABLE_PLAYS = 0.75
 RE_SIGN_CHANCE = 0.6
 ROOKIE_SPOTS = 7  # left open in free agency for the draft class
 REPLACEMENT_IMPACT, REPLACEMENT_AGE = 0.05, 23
+FIRST_GAME_REST = 7  # days, as nflverse records a season opener
 ROLE_WEIGHT = 0.5  # how far a new season's depth chart moves a player's impact
 # offence stat -> the opponent's defensive stat it becomes
 MIRRORED = {"off_epa_per_play": "def_epa_per_play",
             "off_success_rate": "def_success_rate",
+            "pass_epa_per_play": "def_pass_epa_per_play",
+            "rush_epa_per_play": "def_rush_epa_per_play",
             "turnovers_committed": "turnovers_forced"}
 
 
@@ -226,6 +229,7 @@ class SeasonSimulator:
                 team.losses += scored < allowed
                 team.ties += scored == allowed
             self._update_stats(team, scored, allowed)
+            team.stat_state["last_day"] = league.day_index
         self._record_meeting(home.head_coach, away.head_coach,
                              home_score, away_score)
 
@@ -255,6 +259,10 @@ class SeasonSimulator:
             wins = record["wins"].get(home.head_coach, 0) + 0.5 * record["ties"]
             games = record["games"]
         context["h2h_shrunk_rate"] = (wins + PRIOR_WINS) / (games + PRIOR_GAMES)
+        for side, team in (("home", home), ("away", away)):
+            last = team.stat_state.get("last_day")
+            context[f"{side}_rest"] = (
+                FIRST_GAME_REST if last is None else self.league.day_index - last)
         return context
 
     def _record_meeting(self, home, away, home_score, away_score):

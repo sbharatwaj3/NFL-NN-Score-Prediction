@@ -1,17 +1,18 @@
-"""Train the hybrid GRU with a weighted multi-task Huber loss.
+"""Train the final score and box-score model.
 
-Train is 2015-2022 and early stopping watches the 2023 score loss. The 2024-2025
-test seasons are never read here.
+The model is an average of several GRUs that differ only in their random seed,
+blended with a ridge regression on the matchup context (``FINAL``). The choice
+was made on 2023 by experiments.py. Train is 2015-2022 and early stopping watches
+2023; the 2024-2025 test seasons are never used here.
 
 Usage (from the repo root, after prepare_nn_data.py):
-    python src/model/train.py            # one configuration
-    python src/model/train.py --sweep    # hidden size x learning rate, keep best
+    python src/model/train.py [--workers 5]
 """
 
 import argparse
 import copy
-import itertools
 import json
+import multiprocessing as mp
 import sys
 from pathlib import Path
 
@@ -21,20 +22,34 @@ if __package__ in (None, ""):  # allow running as a plain script
 import numpy as np
 import pandas as pd
 import torch
+from sklearn.linear_model import Ridge
 from torch import nn
 
-from src.model.dataset import get_dataloaders, inverse_transform_predictions
+from src.model.dataset import inverse_transform_predictions, load_scalers
 from src.model.extract_targets import BOX_STATS, POST_STATS
-from src.model.gru_model import NFLHybridGRU
-from src.model.prepare_nn_data import MASTER, PROCESSED, SPLIT_SEASONS
+from src.model.gru_model import BlendedPredictor, NFLHybridGRU
+from src.model.prepare_nn_data import (
+    MASTER, PROCESSED, SCHEMA, SPLIT_SEASONS, SPLITS)
 
 ROOT = Path(__file__).resolve().parents[2]
 CHECKPOINT = ROOT / "models" / "gru_best.pt"
 HISTORY = PROCESSED / "training_history.json"
 
-SWEEP = {"hidden_dim": [64, 128], "lr": [1e-3, 5e-4]}
+# The winner of experiments.py on 2023.
+FINAL = dict(params=dict(margin_total=True), seeds=[10, 11, 12, 13, 14],
+             linear_weight=0.25, linear_alpha=1000.0)
 MAX_GRAD_NORM = 1.0
 HUBER = nn.HuberLoss(delta=1.0)
+INPUTS = ("home_seq", "away_seq", "context")
+TARGETS = ("y_score", "y_box")
+MODEL_OPTIONS = ("hidden_dim", "dropout", "pooling", "context_skip",
+                 "margin_total", "box_hidden")
+# Anything an experiment does not set.
+DEFAULTS = dict(
+    hidden_dim=64, dropout=0.35, lr=5e-4, weight_decay=5e-2, batch_size=64,
+    epochs=80, patience=15, lr_patience=5, warmup=5, score_weight=0.5,
+    consistency_weight=0.0, schedule="cosine", monitor="loss", seed=0,
+    pooling="last", context_skip=False, margin_total=False, box_hidden=0)
 
 
 def multitask_loss(pred_score, pred_box, y_score, y_box,
@@ -45,19 +60,59 @@ def multitask_loss(pred_score, pred_box, y_score, y_box,
     return score_weight * score + box_weight * box, score, box
 
 
-def _forward(model, batch, device):
-    return model(*(batch[k].to(device) for k in ("home_seq", "away_seq", "context")))
+def margin_total_loss(pred_score, y_score, score_scale):
+    """Huber loss on margin and total instead of on home and away points."""
+    scale = torch.as_tensor(score_scale, dtype=pred_score.dtype)
+    error = (pred_score - y_score) * scale
+    spread = scale.square().sum().sqrt()
+    combined = torch.stack([error[:, 0] - error[:, 1], error[:, 0] + error[:, 1]], 1)
+    return HUBER(combined / spread, torch.zeros_like(combined))
+
+
+def consistency_loss(pred_score, pred_box, units):
+    """Penalise points that disagree with 7 x (passing + rushing touchdowns).
+
+    ``units`` = (score mean, score scale, box mean, box scale, usual gap). The
+    usual gap, mostly field goals, is the training average.
+    """
+    score_mean, score_scale, box_mean, box_scale, gap = units
+    points = pred_score * score_scale + score_mean
+    box = pred_box * box_scale + box_mean
+    n = len(BOX_STATS)
+    passing, rushing = BOX_STATS.index("pass_tds"), BOX_STATS.index("rush_tds")
+    touchdowns = torch.stack(
+        [box[:, side * n + passing] + box[:, side * n + rushing] for side in (0, 1)], 1)
+    return HUBER((points - 7 * touchdowns - gap) / score_scale, torch.zeros_like(points))
+
+
+def target_units(train: dict):
+    score, box = train["y_score_raw"], train["y_box_raw"]
+    n = len(BOX_STATS)
+    passing, rushing = BOX_STATS.index("pass_tds"), BOX_STATS.index("rush_tds")
+    touchdowns = torch.stack(
+        [box[:, side * n + passing] + box[:, side * n + rushing] for side in (0, 1)], 1)
+    return (score.mean(0), score.std(0, unbiased=False), box.mean(0),
+            box.std(0, unbiased=False), (score - 7 * touchdowns).mean(0))
 
 
 def train_step(model, batch, optimizer, device, score_weight=0.7,
-               box_weight=0.3, max_norm=MAX_GRAD_NORM):
-    """One clipped update. Returns (loss, gradient norm before clipping)."""
+               box_weight=0.3, max_norm=MAX_GRAD_NORM, extra_loss=None):
+    """One clipped update. Returns (loss, gradient norm before clipping).
+
+    ``extra_loss(pred_score, pred_box, y_score)`` returns (score loss or None to
+    keep the usual one, a term to add).
+    """
     model.train()
     optimizer.zero_grad()
-    pred_score, pred_box = _forward(model, batch, device)
-    loss = multitask_loss(
-        pred_score, pred_box, batch["y_score"].to(device),
-        batch["y_box"].to(device), score_weight, box_weight)[0]
+    pred_score, pred_box = model(*(batch[k].to(device) for k in INPUTS))
+    y_score, y_box = (batch[k].to(device) for k in TARGETS)
+    loss, _, box = multitask_loss(
+        pred_score, pred_box, y_score, y_box, score_weight, box_weight)
+    if extra_loss is not None:
+        score, added = extra_loss(pred_score, pred_box, y_score)
+        if score is not None:
+            loss = score_weight * score + box_weight * box
+        loss = loss + added
     loss.backward()
     norm = torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=max_norm)
     optimizer.step()
@@ -65,77 +120,91 @@ def train_step(model, batch, optimizer, device, score_weight=0.7,
 
 
 @torch.no_grad()
-def evaluate_loss(model, loader, device, score_weight, box_weight) -> dict:
+def predict(model, split):
+    """Scaled (score, box) predictions for a whole split."""
     model.eval()
-    totals, games = np.zeros(3), 0
-    for batch in loader:
-        losses = multitask_loss(
-            *_forward(model, batch, device), batch["y_score"].to(device),
-            batch["y_box"].to(device), score_weight, box_weight)
-        size = len(batch["game_id"])
-        totals += size * np.array([part.item() for part in losses])
-        games += size
-    return dict(zip(("loss", "score_loss", "box_loss"), (totals / games).tolist()))
+    return model(*(split[k] for k in INPUTS))
 
 
-def fit(params: dict, device, verbose=True):
-    """Train one configuration. Returns (best model, record, scalers, schema)."""
+def _scheduler(optimizer, params):
+    if params["schedule"] == "plateau":
+        return torch.optim.lr_scheduler.ReduceLROnPlateau(
+            optimizer, factor=0.5, patience=params["lr_patience"])
+    warmup, epochs = params["warmup"], params["epochs"]
+
+    def factor(epoch):
+        if epoch < warmup:
+            return (epoch + 1) / (warmup + 1)
+        progress = (epoch - warmup) / max(1, epochs - warmup)
+        return 0.02 + 0.98 * 0.5 * (1 + np.cos(np.pi * progress))
+
+    return torch.optim.lr_scheduler.LambdaLR(optimizer, factor)
+
+
+def fit(params: dict, splits: dict):
+    """Train one network on ``splits["train"]``, stopping early on ``["val"]``.
+
+    Returns (best model, record). ``params`` overrides ``DEFAULTS``; ``monitor``
+    is the validation figure that picks the epoch: "loss" (weighted), or
+    "score_loss" alone as in Phase 3.
+    """
+    params = {**DEFAULTS, **params}
     torch.manual_seed(params["seed"])
-    train_loader, val_loader, _, scalers, schema = get_dataloaders(
-        batch_size=params["batch_size"], seq_len=params["seq_len"])
-    model = NFLHybridGRU.from_schema(
-        schema, hidden_dim=params["hidden_dim"],
-        dropout=params["dropout"]).to(device)
+    train, val = splits["train"], splits["val"]
+    units = target_units(train)
+    model = NFLHybridGRU(
+        train["home_seq"].shape[2], train["context"].shape[1],
+        score_dim=train["y_score"].shape[1], box_dim=train["y_box"].shape[1],
+        score_scale=units[1].tolist(), **{k: params[k] for k in MODEL_OPTIONS})
     optimizer = torch.optim.AdamW(
         model.parameters(), lr=params["lr"], weight_decay=params["weight_decay"])
-    scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(
-        optimizer, factor=0.5, patience=params["lr_patience"])
-    weights = params["score_weight"], params["box_weight"]
+    scheduler = _scheduler(optimizer, params)
+    weights = params["score_weight"], 1 - params["score_weight"]
 
+    def extra(pred_score, pred_box, y_score):
+        score = (margin_total_loss(pred_score, y_score, units[1])
+                 if params["margin_total"] else None)
+        added = (params["consistency_weight"] * consistency_loss(
+            pred_score, pred_box, units) if params["consistency_weight"] else 0.0)
+        return score, added
+
+    games = len(train["context"])
     best, epochs, stale = None, [], 0
     for epoch in range(1, params["epochs"] + 1):
-        losses = [train_step(model, batch, optimizer, device, *weights)[0]
-                  for batch in train_loader]
-        val = evaluate_loss(model, val_loader, device, *weights)
-        scheduler.step(val["score_loss"])
-        epochs.append({
-            "epoch": epoch, "train_loss": float(np.mean(losses)),
-            "lr": optimizer.param_groups[0]["lr"],
-            **{f"val_{name}": value for name, value in val.items()}})
-        if best is None or val["score_loss"] < best["val"]["score_loss"]:
-            best = {"epoch": epoch, "val": val,
+        losses = []
+        for rows in torch.randperm(games).split(params["batch_size"]):
+            batch = {k: train[k][rows] for k in INPUTS + TARGETS}
+            losses.append(train_step(
+                model, batch, optimizer, "cpu", *weights, extra_loss=extra)[0])
+        result = multitask_loss(*predict(model, val), val["y_score"], val["y_box"],
+                                *weights)
+        result = dict(zip(("loss", "score_loss", "box_loss"),
+                          (part.item() for part in result)))
+        lr = optimizer.param_groups[0]["lr"]
+        scheduler.step(*([result[params["monitor"]]]
+                         if params["schedule"] == "plateau" else []))
+        epochs.append({"epoch": epoch, "train_loss": float(np.mean(losses)), "lr": lr,
+                       **{f"val_{name}": value for name, value in result.items()}})
+        if best is None or result[params["monitor"]] < best["val"][params["monitor"]]:
+            best = {"epoch": epoch, "val": result,
                     "state": copy.deepcopy(model.state_dict())}
             stale = 0
         else:
             stale += 1
             if stale >= params["patience"]:
                 break
-
     model.load_state_dict(best["state"])
-    record = {"hyperparameters": params, "epochs": epochs,
-              "best_epoch": best["epoch"], "best_val": best["val"]}
-    if verbose:
-        print(f"hidden={params['hidden_dim']:<4d} lr={params['lr']:<7g} "
-              f"stopped after {len(epochs):3d} epochs, best epoch "
-              f"{best['epoch']:3d}: val score loss {best['val']['score_loss']:.4f}, "
-              f"box loss {best['val']['box_loss']:.4f}")
-    return model.eval(), record, scalers, schema
+    return model.eval(), {"hyperparameters": params, "epochs": epochs,
+                          "best_epoch": best["epoch"], "best_val": best["val"]}
 
 
-@torch.no_grad()
-def residual_covariance(model, scalers, params, device) -> torch.Tensor:
-    """Covariance of the 12 validation errors, in points, yards and counts.
-
-    The simulator draws its game-to-game noise from this.
-    """
-    val_loader = get_dataloaders(params["batch_size"], params["seq_len"])[1]
-    errors = []
-    for batch in val_loader:
-        score, box = inverse_transform_predictions(
-            *_forward(model, batch, device), scalers)
-        errors.append(torch.cat([batch["y_score_raw"] - score,
-                                 batch["y_box_raw"] - box], dim=1))
-    return torch.tensor(np.cov(torch.cat(errors).numpy(), rowvar=False))
+def fit_linear(train: dict, alpha: float):
+    """Ridge from the context to all 12 scaled targets: (weight, bias)."""
+    x = train["context"].double().numpy()
+    y = torch.cat([train["y_score"], train["y_box"]], dim=1).double().numpy()
+    ridge = Ridge(alpha=alpha).fit(x, y)
+    return (torch.tensor(ridge.coef_, dtype=torch.float32),
+            torch.tensor(ridge.intercept_, dtype=torch.float32))
 
 
 def post_stat_coefficients(master: pd.DataFrame) -> torch.Tensor:
@@ -155,74 +224,95 @@ def post_stat_coefficients(master: pd.DataFrame) -> torch.Tensor:
     return torch.tensor(coefficients)
 
 
-def save_checkpoint(path, model, record, scalers, schema, device):
+@torch.no_grad()
+def residual_covariance(model, val, scalers) -> torch.Tensor:
+    """Covariance of the 12 validation errors, in points, yards and counts.
+
+    The simulator draws its game-to-game noise from this.
+    """
+    score, box = inverse_transform_predictions(*predict(model, val), scalers)
+    errors = torch.cat([val["y_score_raw"] - score, val["y_box_raw"] - box], dim=1)
+    return torch.tensor(np.cov(errors.numpy(), rowvar=False))
+
+
+def usual_qb_delta(master: pd.DataFrame) -> float:
+    """Average ``qb_delta`` when a team changes quarterback, training seasons."""
+    games = master[master["season"].isin(SPLIT_SEASONS["train"])]
+    deltas = np.concatenate([
+        games.loc[games[f"{side}_qb_out"] == 1, f"{side}_qb_delta"]
+        for side in ("home", "away")])
+    return float(deltas.mean())
+
+
+def blend(members, train, linear_weight, linear_alpha) -> BlendedPredictor:
+    model = BlendedPredictor(members, linear_weight)
+    if linear_weight:
+        weight, bias = fit_linear(train, linear_alpha)
+        model.linear.load_state_dict({"weight": weight, "bias": bias})
+    return model.eval()
+
+
+def save_checkpoint(path, model, val, hyperparameters, records):
+    schema = json.loads(SCHEMA.read_text(encoding="utf-8"))
+    master = pd.read_parquet(MASTER)
+    result = multitask_loss(*predict(model, val), val["y_score"], val["y_box"], 0.5, 0.5)
     path.parent.mkdir(parents=True, exist_ok=True)
     torch.save({
-        "state_dict": {k: v.cpu() for k, v in model.state_dict().items()},
+        "state_dict": model.state_dict(),
         "model_config": model.config,
-        "hyperparameters": record["hyperparameters"],
-        "best_epoch": record["best_epoch"],
-        "best_val": record["best_val"],
-        "residual_cov": residual_covariance(
-            model, scalers, record["hyperparameters"], device),
-        "post_stat_coef": post_stat_coefficients(pd.read_parquet(MASTER)),
+        "hyperparameters": hyperparameters,
+        "best_epoch": [r["best_epoch"] for r in records],
+        "best_val": dict(zip(("loss", "score_loss", "box_loss"),
+                             (part.item() for part in result))),
+        "residual_cov": residual_covariance(model, val, load_scalers()),
+        "post_stat_coef": post_stat_coefficients(master),
+        "usual_qb_delta": usual_qb_delta(master),
         **{key: schema[key] for key in (
             "seq_len", "team_features", "context_features", "score_targets",
             "box_targets")},
     }, path)
 
 
-def parse_args(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--hidden-dim", type=int, default=64)
-    parser.add_argument("--lr", type=float, default=1e-3)
-    parser.add_argument("--dropout", type=float, default=0.2)
-    parser.add_argument("--weight-decay", type=float, default=1e-2)
-    parser.add_argument("--batch-size", type=int, default=64)
-    parser.add_argument("--seq-len", type=int, default=8)
-    parser.add_argument("--epochs", type=int, default=150)
-    parser.add_argument("--patience", type=int, default=15,
-                        help="epochs without a better val score loss before stopping")
-    parser.add_argument("--lr-patience", type=int, default=5)
-    parser.add_argument("--score-weight", type=float, default=0.7)
-    parser.add_argument("--box-weight", type=float, default=None,
-                        help="default: 1 - score weight")
-    parser.add_argument("--seed", type=int, default=42)
-    parser.add_argument("--sweep", action="store_true",
-                        help=f"try every combination of {SWEEP}")
-    parser.add_argument("--output", type=Path, default=CHECKPOINT)
-    parser.add_argument("--history", type=Path, default=HISTORY)
-    args = parser.parse_args(argv)
-    if args.box_weight is None:
-        args.box_weight = round(1 - args.score_weight, 6)
-    return args
+def _train_member(params):
+    torch.set_num_threads(1)
+    splits = torch.load(SPLITS, weights_only=True)
+    model, record = fit(params, splits)
+    # Plain arrays: sharing tensors between processes is fragile on Windows.
+    return ({k: v.numpy() for k, v in model.state_dict().items()},
+            model.config, record)
 
 
 def main(argv=None):
-    args = parse_args(argv)
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    base = {k: v for k, v in vars(args).items()
-            if k not in ("sweep", "output", "history")}
-    grid = [dict(zip(SWEEP, values)) for values in itertools.product(*SWEEP.values())
-            ] if args.sweep else [{}]
-    print(f"device: {device}; {len(grid)} configuration(s)")
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--workers", type=int, default=5)
+    parser.add_argument("--output", type=Path, default=CHECKPOINT)
+    parser.add_argument("--history", type=Path, default=HISTORY)
+    args = parser.parse_args(argv)
 
-    best, records = None, []
-    for overrides in grid:
-        model, record, scalers, schema = fit({**base, **overrides}, device)
+    jobs = [{**DEFAULTS, **FINAL["params"], "seed": seed} for seed in FINAL["seeds"]]
+    with mp.get_context("spawn").Pool(min(args.workers, len(jobs))) as pool:
+        trained = pool.map(_train_member, jobs, chunksize=1)
+    members, records = [], []
+    for state, config, record in trained:
+        member = NFLHybridGRU(**config)
+        member.load_state_dict({k: torch.from_numpy(v) for k, v in state.items()})
+        members.append(member)
         records.append(record)
-        if best is None or (record["best_val"]["score_loss"]
-                            < best[1]["best_val"]["score_loss"]):
-            best = model, record, scalers, schema
+        print(f"seed {record['hyperparameters']['seed']}: best epoch "
+              f"{record['best_epoch']:2d} of {len(record['epochs'])}, val score loss "
+              f"{record['best_val']['score_loss']:.4f}, box loss "
+              f"{record['best_val']['box_loss']:.4f}")
 
-    save_checkpoint(args.output, *best, device)
+    splits = torch.load(SPLITS, weights_only=True)
+    model = blend(members, splits["train"], FINAL["linear_weight"],
+                  FINAL["linear_alpha"])
+    save_checkpoint(args.output, model, splits["val"],
+                    {**FINAL, "params": {**DEFAULTS, **FINAL["params"]}}, records)
     args.history.parent.mkdir(parents=True, exist_ok=True)
-    args.history.write_text(json.dumps(
-        {"runs": records, "best_run": records.index(best[1])}, indent=2),
-        encoding="utf-8")
-    print(f"best: hidden={best[1]['hyperparameters']['hidden_dim']} "
-          f"lr={best[1]['hyperparameters']['lr']:g}\n"
-          f"-> {args.output}\n-> {args.history}")
+    args.history.write_text(json.dumps({"runs": records}, indent=2), encoding="utf-8")
+    saved = torch.load(args.output, weights_only=True)["best_val"]
+    print(f"blend: val score loss {saved['score_loss']:.4f}, box loss "
+          f"{saved['box_loss']:.4f}\n-> {args.output}\n-> {args.history}")
 
 
 if __name__ == "__main__":

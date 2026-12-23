@@ -117,7 +117,7 @@ def test_team_game_stats_attributes_turnovers_to_the_team_that_lost_the_ball():
 
     def play(posteam, defteam, epa, is_pass, **extra):
         row = {"game_id": "g1", "posteam": posteam, "defteam": defteam,
-               "epa": epa, "success": float(epa > 0),
+               "epa": epa, "success": float(epa > 0), "yards_gained": 10 * epa,
                "pass": float(is_pass), "rush": float(not is_pass),
                "interception": 0.0, "fumble_lost": 0.0,
                "fumbled_1_team": None, "fumbled_2_team": None,
@@ -140,6 +140,12 @@ def test_team_game_stats_attributes_turnovers_to_the_team_that_lost_the_ball():
 
     assert a["off_epa_per_play"] == pytest.approx(0.25)  # punt excluded
     assert a["def_epa_per_play"] == pytest.approx(-0.8)
+    # What a defence allows is what its opponent gained.
+    for kind in ("pass", "rush"):
+        assert a[f"def_{kind}_epa_per_play"] == pytest.approx(
+            b[f"{kind}_epa_per_play"], nan_ok=True)
+    assert a["yards_per_play"] == pytest.approx(10 * a["off_epa_per_play"])
+    assert 0 <= a["pass_rate"] <= 1 and a["plays"] >= 1
     assert a["off_success_rate"] == pytest.approx(0.5)
     assert a["pass_epa_per_play"] == pytest.approx(1.0)
     assert a["rush_epa_per_play"] == pytest.approx(-0.5)
@@ -153,7 +159,7 @@ def test_two_lost_fumbles_on_one_play_charge_both_teams():
     games = games_frame([
         ("g1", 2020, 1, "2020-09-13", "REG", "AAA", "BBB", 24, 17, "dome", "S", 70, 0),
     ])
-    base = {"game_id": "g1", "epa": 0.0, "success": 0.0, "pass": 1.0, "rush": 0.0,
+    base = {"game_id": "g1", "epa": 0.0, "success": 0.0, "yards_gained": 0.0, "pass": 1.0, "rush": 0.0,
             "interception": 0.0, "fumble_lost": 0.0, "fumbled_1_team": None,
             "fumbled_2_team": None, "fumble_recovery_1_team": None,
             "fumble_recovery_2_team": None}
@@ -175,7 +181,7 @@ def test_fumble_out_through_the_end_zone_is_a_turnover():
     games = games_frame([
         ("g1", 2020, 1, "2020-09-13", "REG", "AAA", "BBB", 24, 17, "dome", "S", 70, 0),
     ])
-    base = {"game_id": "g1", "epa": 0.0, "success": 0.0, "pass": 1.0, "rush": 0.0,
+    base = {"game_id": "g1", "epa": 0.0, "success": 0.0, "yards_gained": 0.0, "pass": 1.0, "rush": 0.0,
             "interception": 0.0, "fumble_lost": 0.0, "fumbled_1_team": None,
             "fumbled_2_team": None, "fumble_recovery_1_team": None,
             "fumble_recovery_2_team": None}

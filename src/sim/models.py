@@ -73,6 +73,24 @@ def starter_value(players, side: str) -> float:
     return total
 
 
+def lineup_missing(players, side: str) -> float:
+    """Share of the best lineup's value lost to unavailable players, 0 to 1.
+
+    ``players`` holds (group, impact, available). Quarterbacks are left out: they
+    have their own features. The training data and the simulator both use this.
+    """
+    full = active = 0.0
+    for group, (slots, weight) in STARTERS[side].items():
+        if group == "QB":
+            continue
+        ranked = sorted(((impact, bool(available)) for g, impact, available
+                         in players if g == group), reverse=True)
+        full += weight * sum(impact for impact, _ in ranked[:slots])
+        active += weight * sum(
+            [impact for impact, available in ranked if available][:slots])
+    return 1.0 - active / full if full else 0.0
+
+
 @dataclass
 class Team:
     team: str

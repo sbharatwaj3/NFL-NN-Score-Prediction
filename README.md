@@ -82,6 +82,14 @@ one row per completed game:
 .venv\Scripts\python src/data/rookie_impact.py
 ```
 
+**5b. Work out who is available for each game** (roster status, injury report,
+announced quarterback and earlier snap counts) into
+`data/processed/roster_strength.parquet`:
+
+```powershell
+.venv\Scripts\python src/data/roster_strength.py
+```
+
 **6. Join everything** into `data/processed/team_week_features.parquet`:
 
 ```powershell
@@ -125,16 +133,29 @@ column and size):
 .venv\Scripts\python src/model/prepare_nn_data.py
 ```
 
-**10. Train the GRU** on 2015-2022, stopping early on 2023. This writes
-`models/gru_best.pt` and `data/processed/training_history.json`. `--sweep` tries
-two hidden sizes and two learning rates and keeps the best (CPU is enough):
+**10. Train the model** on 2015-2022, stopping early on 2023: five GRUs that
+differ only in their random seed, averaged and blended with a small ridge
+regression. This writes `models/gru_best.pt` and
+`data/processed/training_history.json` (CPU is enough):
 
 ```powershell
-.venv\Scripts\python src/model/train.py --sweep
+.venv\Scripts\python src/model/train.py
 ```
 
-**11. Benchmark it** on the held-out 2024-2025 seasons, writing
-`data/processed/v2_eval_report.json`:
+The settings were chosen on 2023 by the experiments below, which write
+`data/processed/phase3_5_experiments.json`. Re-running them is optional:
+
+```powershell
+.venv\Scripts\python src/model/experiments.py
+```
+
+```powershell
+.venv\Scripts\python src/model/experiments.py --confirm
+```
+
+**11. Benchmark it** on the held-out 2024-2025 seasons, next to Phase 3, Vegas and
+V1's Week 11 slate, writing `data/processed/v2_eval_report.json`. Do not tune on
+the result:
 
 ```powershell
 .venv\Scripts\python src/model/evaluate.py
@@ -205,12 +226,14 @@ home, away, box = predictor.predict_game_with_box(
 ```
 
 - Use one predictor per simulated league: it keeps the league scoring level.
-- Injuries and that scoring level are handled by rule, not learned. See the notes
-  at the top of [gru_predictor.py](src/sim/gru_predictor.py).
+- Injuries are learned: the current roster becomes the same inputs the model was
+  trained on. Neutral sites are handled by rule. See the notes at the top of
+  [gru_predictor.py](src/sim/gru_predictor.py).
 - The model was trained on 2015-2022, so backtests of those seasons are not
   out of sample.
-- V1's "combined error" formula is not recorded here, so the benchmark's figure
-  should not be compared with V1's 14.5 until it is confirmed.
+- V1's 14.5 is the average of margin error and total error, half the size of this
+  project's headline "combined error". `evaluate.py` prints both; only
+  `v1_combined_error` may be compared with V1 or the ESPN analysts.
 
 ## Watch a season in the terminal
 

@@ -35,6 +35,11 @@ FEATURE_NAMES = {
     "rush_epa_per_play": "rush_epa",
     "turnovers_committed": "turnovers_committed",
     "turnovers_forced": "turnovers_forced",
+    "def_pass_epa_per_play": "def_pass_epa_allowed",
+    "def_rush_epa_per_play": "def_rush_epa_allowed",
+    "plays": "plays_per_game",
+    "pass_rate": "pass_rate",
+    "yards_per_play": "yards_per_play",
 }
 GAME_STATS = list(FEATURE_NAMES)
 EWMA_SPANS = (3, 5)
@@ -50,7 +55,7 @@ PBP_TEAM_COLUMNS = [
     "fumble_recovery_1_team", "fumble_recovery_2_team",
 ]
 PBP_COLUMNS = [GAME_ID, "epa", "success", "pass", "rush", "interception",
-               "fumble_lost", "weather", *PBP_TEAM_COLUMNS]
+               "fumble_lost", "weather", "yards_gained", *PBP_TEAM_COLUMNS]
 
 CONTEXT_COLUMNS = [
     GAME_ID, SEASON, WEEK, "game_type", "gameday", "home_team", "away_team",
@@ -145,7 +150,10 @@ def team_game_stats(pbp, games):
     plays = pbp[((pbp["pass"] == 1) | (pbp["rush"] == 1)) & pbp["epa"].notna()]
     keys = [GAME_ID, "posteam"]
     offense = plays.groupby(keys).agg(
-        off_epa_per_play=("epa", "mean"), off_success_rate=("success", "mean"))
+        off_epa_per_play=("epa", "mean"), off_success_rate=("success", "mean"),
+        plays=("epa", "size"), pass_rate=("pass", "mean"),
+        yards_per_play=("yards_gained", "mean"))
+    offense["plays"] = offense["plays"].astype(float)
     offense["pass_epa_per_play"] = (
         plays[plays["pass"] == 1].groupby(keys)["epa"].mean())
     offense["rush_epa_per_play"] = (
@@ -184,11 +192,13 @@ def team_game_stats(pbp, games):
     # A team's defensive numbers are its opponent's offensive numbers.
     mirrored = team_games[[
         GAME_ID, TEAM, "off_epa_per_play", "off_success_rate",
-        "turnovers_committed",
+        "pass_epa_per_play", "rush_epa_per_play", "turnovers_committed",
     ]].rename(columns={
         TEAM: "opponent",
         "off_epa_per_play": "def_epa_per_play",
         "off_success_rate": "def_success_rate",
+        "pass_epa_per_play": "def_pass_epa_per_play",
+        "rush_epa_per_play": "def_rush_epa_per_play",
         "turnovers_committed": "turnovers_forced",
     })
     return team_games.merge(
