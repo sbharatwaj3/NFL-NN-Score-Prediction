@@ -71,13 +71,23 @@ V2 replaces the V1 Gemini 2.5 Flash prompt-based baseline (which matched ESPN an
    * Train with Huber Loss; evaluate on Win Accuracy (%) and Combined Error (Spread + Point Differential).
 3. **Sync Point 3 (GitHub Merge):** Tune hyperparameters and benchmark V2 directly against the V1 Week 11 / 2025 baseline.
 
+### Phase 3.5: GRU Tuning, Box-Score Upgrade & V1 Alignment (`phase3.5-gru-tuning`)
+
+**Goal:** Fix the Phase 3 weak spots (total points, box scores, roster blindness) and compare with V1 on V1's own formula.
+
+1. **V1 formula:** the mean over games of `(|margin error| + |total points error|) / 2`, on V1's 14-game Week 11, 2025 slate (V1 = 14.50, ESPN analysts 10.8–11.7).
+2. **Features:** pre-game roster strength and quarterback changes, pace, and offence-versus-defence matchups.
+3. **Experiments:** `src/model/experiments.py`, compared on 2023 only; 2024–2025 is scored once, after the winner is locked.
+4. **Simulator:** the same features computed live from `LeagueState`, replacing the hardcoded injury rule.
+
 ### Phase 4: Historical Calibration & Monte Carlo Rollouts
 
 **Goal:** Validate the simulator against real NFL history, then plug the trained GRU into `ScorePredictor` for multi-year forecasting.
 
 1. **Historical Backtest & Calibration (Person A)**
-   * Seed the simulator with 2018–2019 rosters and simulate 3 seasons forward (100+ Monte Carlo runs).
-   * Compare simulated scoring, injury volume, trades, and win-total spreads against actual 2019–2021 NFL stats; tune `event_params.json` as needed.
+   * Backtest on **2024–2025**, the seasons the model has never seen. (2019–2021 is inside the 2015–2022 training split, so a backtest there would reuse games the model learned from.)
+   * Seed the simulator with the 2024 preseason league and simulate 2 seasons forward (100+ Monte Carlo runs).
+   * Compare simulated scoring, injury volume, trades, and win-total spreads against actual 2024–2025 NFL stats. Tune `event_params.json` on 2023 or earlier only, so 2024–2025 stays unseen.
 2. **Monte Carlo Runner & Stress Tests (Person B)**
    * Build `run_monte_carlo(n_sims=1000, n_years=3)` using `multiprocessing` or batched GPU inference.
    * **3-Year Forecast (2027–2029):** Aggregate franchise win distributions and confidence intervals.

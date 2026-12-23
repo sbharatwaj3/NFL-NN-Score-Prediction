@@ -38,6 +38,9 @@ FROM_PHASE_1 = {
     "off_success_rate": "post_success_rate",
     "pass_epa_per_play": "post_pass_epa",
     "rush_epa_per_play": "post_rush_epa",
+    "plays": "post_plays",
+    "pass_rate": "post_pass_rate",
+    "yards_per_play": "post_yards_per_play",
 }
 POST_STATS = [name for name in FROM_PHASE_1.values() if name.startswith("post_")]
 

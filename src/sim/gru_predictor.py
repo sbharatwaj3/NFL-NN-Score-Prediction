@@ -8,15 +8,16 @@ Each ``Team.history`` holds its last games in the model's per-game features.
 the engine adds every simulated game through ``record_result``. A team with
 fewer games than the sequence length is padded with zeros, as in training.
 
-Three things are handled by rule rather than learned:
-* The model predicts a little low, and in a simulation its own scores become
-  its history, so league scoring would sink season after season. Both teams get
-  the same offset to hold the league at the training average, which leaves
-  margins and winners alone (``scoring_anchor=False`` turns this off).
-* It was never shown rosters, so injuries move its prediction by the same
-  ``STRENGTH_POINTS`` per unit of lost lineup strength as the baseline uses
-  (``injury_points=0`` turns this off).
-* It has no neutral-site input, so a neutral game is averaged over both
+Injuries are learned: before each game the current roster is turned into the same
+``qb_out``, ``qb_delta``, ``off_missing`` and ``def_missing`` inputs that
+``src/data/roster_strength.py`` computes for real games, and the pace, matchup
+and rest inputs come from the team's current stats.
+
+Two things are still handled by rule:
+* ``scoring_anchor`` (see ``__init__``) can hold the league at the training
+  scoring level by giving both teams the same offset, which leaves margins and
+  winners alone.
+* The model has no neutral-site input, so a neutral game is averaged over both
   home/away assignments.
 
 The scoring offset is learned from the games this predictor has recorded, so
@@ -32,14 +33,16 @@ import numpy as np
 import pandas as pd
 import torch
 
+from src.data.build_features import ROSTER_FEATURES
+from src.data.roster_strength import QB_VALUES
 from src.model.extract_targets import BOX_STATS, POST_STATS
 from src.model.gru_model import load_checkpoint
 from src.model.prepare_nn_data import (
-    DIFFERENTIALS, MASTER, PREGAME, SCALERS, SCHEMA, TEAM_FEATURES,
-    build_team_log)
+    DIFFERENTIALS, MASTER, PREGAME, SCALERS, SCHEMA, STEADY, TEAM_FEATURES,
+    build_team_log, matchup_features, steady)
 from src.model.train import CHECKPOINT
-from src.sim.models import starter_value
-from src.sim.predictor import BaselineScorePredictor, ScorePredictor
+from src.sim.models import lineup_missing
+from src.sim.predictor import ScorePredictor
 
 OVERTIME_CHANCE = 0.94  # share of level games that overtime settles
 REST_DAYS = 7
@@ -49,9 +52,7 @@ ANCHOR_PRIOR = 32  # games' worth of "no offset needed" to start from
 
 class GRUScorePredictor(ScorePredictor):
     def __init__(self, checkpoint=CHECKPOINT, scalers=SCALERS, schema=SCHEMA,
-                 noise_scale=1.0,
-                 injury_points=BaselineScorePredictor.STRENGTH_POINTS,
-                 scoring_anchor=True, league=None):
+                 noise_scale=1.0, scoring_anchor=True, league=None):
         """``league``, if given, is passed to ``seed_history``."""
         if not Path(checkpoint).exists():
             raise FileNotFoundError(f"{checkpoint}: run src/model/train.py first")
@@ -82,7 +83,9 @@ class GRUScorePredictor(ScorePredictor):
             per_point + np.roll(per_point, len(BOX_STATS), axis=0)[:, ::-1]) / 2
         self._post_coef = saved["post_stat_coef"].numpy()
         self.noise_scale = noise_scale
-        self.injury_points = injury_points
+        # What a change of quarterback usually costs, for players with no record.
+        self._usual_qb_delta = float(saved["usual_qb_delta"])
+        self._qb_values = {}
         self._pending = {}  # (home, away) -> (box, level) predicted for that game
         # Mean points per team the model was trained on.
         self._anchor = (float(self._scale["score"][0].mean())
@@ -103,6 +106,10 @@ class GRUScorePredictor(ScorePredictor):
             past = log[log["team"] == code].tail(self.seq_len)
             team.history = [(None, row) for row in
                             past[TEAM_FEATURES].to_numpy(float)]
+        values = pd.read_parquet(QB_VALUES)
+        values = values[values["season"] < league.season]
+        self._qb_values = values.sort_values(["season", "week"]).groupby(
+            "passer_id")["value_after"].last().to_dict()
 
     def record_result(self, home, away, context, home_score, away_score):
         """Add a finished game to both teams' histories.
@@ -127,10 +134,12 @@ class GRUScorePredictor(ScorePredictor):
                                           (away, *lines[::-1], 0.0)):
             games_played = team.rolling_stats.get("games_played", 0)
             last = team.history[-1][0] if team.history else None
-            rest = REST_DAYS
-            if games_played and week is not None and last is not None and week > last:
+            rest = context.get("home_rest" if is_home else "away_rest", REST_DAYS)
+            if "home_rest" not in context and games_played and week is not None and last is not None and week > last:
                 rest = REST_DAYS * (week - last)
-            pregame = [self._stat(team, name) for name in PREGAME]
+            lineup = self._roster_features(team)
+            pregame = [*(self._stat(team, name) for name in PREGAME),
+                       *(lineup[name] for name in ROSTER_FEATURES)]
             row = np.concatenate(
                 [own, other, [is_home, rest, games_played], pregame])
             team.history = [*team.history, (week, row)][-self.seq_len:]
@@ -140,6 +149,33 @@ class GRUScorePredictor(ScorePredictor):
     def _stat(self, team, name):
         value = team.rolling_stats.get(name)
         return self._default[f"pre_{name}"] if value is None else value
+
+    def _roster_features(self, team) -> dict:
+        """The roster inputs for the team as it stands now."""
+        quarterbacks = sorted(
+            (p for p in team.roster if p.group == "QB"),
+            key=lambda p: (-p.impact_rating, p.player_id))
+        starter = next((p for p in quarterbacks if p.available), None)
+        changed = bool(quarterbacks) and starter is not quarterbacks[0]
+        delta = 0.0
+        if changed:
+            known = [self._qb_values.get(p.player_id) if p else None
+                     for p in (starter, quarterbacks[0])]
+            delta = (self._usual_qb_delta if None in known
+                     else known[0] - known[1])
+        players = [(p.group, p.impact_rating, p.available) for p in team.roster]
+        return {"qb_out": float(changed), "qb_delta": delta,
+                "off_missing": lineup_missing(players, "offense"),
+                "def_missing": lineup_missing(players, "defense")}
+
+    def _matchup_side(self, team, rest) -> dict:
+        """One team's inputs to ``matchup_features``."""
+        games = team.rolling_stats.get("games_played", 0)
+        side = {}
+        for name in STEADY:
+            value = self._stat(team, name)
+            side[name] = steady(value, team.preseason_stats.get(name, value), games)
+        return {**side, **self._roster_features(team), "rest": rest}
 
     def _sequence(self, team) -> np.ndarray:
         """(seq_len, features), scaled, oldest first, zeros on the left."""
@@ -154,10 +190,12 @@ class GRUScorePredictor(ScorePredictor):
         temp, wind = context.get("temp"), context.get("wind")
         mean, scale = self._scale["context"]
         names = self.schema["context_features"]
+        wind = mean[names.index("wind")] if wind is None else wind
+        is_dome = float(context.get("is_dome", False))
         values = {
             "temp": mean[names.index("temp")] if temp is None else temp,
-            "wind": mean[names.index("wind")] if wind is None else wind,
-            "is_dome": float(context.get("is_dome", False)),
+            "wind": wind,
+            "is_dome": is_dome,
             "is_playoff": float(context.get("is_playoff", False)),
             "weather_imputed": 0.0,
             "h2h_shrunk_rate": context.get("h2h_shrunk_rate", 0.5),
@@ -168,6 +206,10 @@ class GRUScorePredictor(ScorePredictor):
             "away_owner_meddling_tier": away.owner_tier,
             **{f"diff_{name}": self._stat(home, name) - self._stat(away, name)
                for name in DIFFERENTIALS},
+            **matchup_features(
+                self._matchup_side(home, context.get("home_rest", REST_DAYS)),
+                self._matchup_side(away, context.get("away_rest", REST_DAYS)),
+                wind, is_dome),
         }
         return (np.array([values[name] for name in names], float) - mean) / scale
 
@@ -200,8 +242,10 @@ class GRUScorePredictor(ScorePredictor):
         """(12 expected values, the model's own mean points for this game)."""
         values = self._model_output(home, away, context)
         if context.get("is_neutral"):
-            flipped = dict(context, h2h_shrunk_rate=1 - context.get(
-                "h2h_shrunk_rate", 0.5))
+            flipped = dict(
+                context, h2h_shrunk_rate=1 - context.get("h2h_shrunk_rate", 0.5),
+                home_rest=context.get("away_rest", REST_DAYS),
+                away_rest=context.get("home_rest", REST_DAYS))
             other = self._model_output(away, home, flipped)
             n = len(BOX_STATS)
             swapped = np.concatenate(
@@ -209,26 +253,8 @@ class GRUScorePredictor(ScorePredictor):
             values = (values + swapped) / 2
         level = float(values[:2].mean())
         shift = np.full(2, self._offset())
-        if self.injury_points:
-            shift = shift + self._injury_shift(home, away)
         values = values + np.concatenate([shift, self._box_per_point @ shift])
         return values, level
-
-    def _injury_shift(self, home, away) -> np.ndarray:
-        """Points [home, away] gain or lose from who is unavailable."""
-        lost = []
-        for team in (home, away):
-            active = team.get_active_strength()
-            reference = team.strength_reference or {}
-            lost.append({
-                side: active[side] - (
-                    starter_value(team.roster, side) / reference[side]
-                    if reference.get(side) else 1.0)
-                for side in ("offense", "defense")})
-        home_lost, away_lost = lost
-        return self.injury_points * np.array([
-            home_lost["offense"] - away_lost["defense"],
-            away_lost["offense"] - home_lost["defense"]])
 
     @staticmethod
     def _finish_box(box, scores) -> np.ndarray:

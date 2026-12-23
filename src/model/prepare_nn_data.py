@@ -22,6 +22,7 @@ import pandas as pd
 import torch
 from sklearn.preprocessing import StandardScaler
 
+from src.data.build_features import ROSTER_FEATURES
 from src.data.clean_and_engineer import EWMA_SPANS, FEATURE_NAMES
 from src.data.constants import GAME_ID, SEASON, TEAM, WEEK
 from src.data.scale_features import TRAIN_SEASONS
@@ -46,7 +47,8 @@ PREGAME = [f"{name}{suffix}"
 TEAM_FEATURES = [
     "points_scored", *ACTUAL[1:],
     "points_allowed", *(f"opp_{stat}" for stat in ACTUAL[1:]),
-    "is_home", "rest", "games_played", *(f"pre_{stat}" for stat in PREGAME),
+    "is_home", "rest", "games_played",
+    *(f"pre_{stat}" for stat in PREGAME + ROSTER_FEATURES),
 ]
 
 # Home minus away, both as they stood before kickoff.
@@ -58,8 +60,58 @@ MATCHUP = [
     "home_gm_aggressiveness_tier", "away_gm_aggressiveness_tier",
     "home_owner_meddling_tier", "away_owner_meddling_tier",
 ]
-FLAGS = ["is_dome", "is_playoff", "weather_imputed", "h2h_sig_flag"]
-CONTEXT_FEATURES = MATCHUP + [f"diff_{stat}" for stat in DIFFERENTIALS]
+
+# A team's rolling stats restart every season, so early on they rest on one or
+# two games. The matchup features use them shrunk toward the preseason figure.
+STEADY_PRIOR_GAMES = 6
+STEADY = ["ppg", "papg", "pass_epa", "rush_epa", "def_pass_epa_allowed",
+          "def_rush_epa_allowed", "plays_per_game", "pass_rate", "yards_per_play"]
+SHORT_WEEK_DAYS = 5  # a Sunday to Thursday turnaround is 4
+REST_RANGE = (4, 14)
+MATCHUP_DERIVED = [
+    *(f"{side}_{stat}" for side in ("home", "away") for stat in ROSTER_FEATURES),
+    *(f"{side}_{stat}" for side in ("home", "away")
+      for stat in ("rest_days", "short_week", "points_matchup", "pass_matchup",
+                   "rush_matchup", "yards_per_play_steady")),
+    "combined_pace", "combined_pass_rate", "wind_x_pass_rate",
+    "dome_x_pass_rate",
+]
+FLAGS = ["is_dome", "is_playoff", "weather_imputed", "h2h_sig_flag",
+         "home_qb_out", "away_qb_out", "home_short_week", "away_short_week"]
+CONTEXT_FEATURES = (MATCHUP + [f"diff_{stat}" for stat in DIFFERENTIALS]
+                    + MATCHUP_DERIVED)
+
+
+def steady(value, preseason, games_played):
+    """A season-to-date mean shrunk toward the figure the team started from."""
+    return (games_played * value + STEADY_PRIOR_GAMES * preseason) / (
+        games_played + STEADY_PRIOR_GAMES)
+
+
+def matchup_features(home, away, wind, is_dome) -> dict:
+    """``MATCHUP_DERIVED`` by name, from numbers or from whole columns.
+
+    ``home`` and ``away`` map each ``ROSTER_FEATURES`` name, each ``STEADY`` name
+    (already shrunk) and ``rest`` to its value. The simulator calls this too.
+
+    A defence's figures are what it ALLOWS, so an attack meets a soft defence
+    when both numbers are high. They are therefore added, not subtracted.
+    """
+    out = {}
+    for side, own, other in (("home", home, away), ("away", away, home)):
+        for stat in ROSTER_FEATURES:
+            out[f"{side}_{stat}"] = own[stat]
+        out[f"{side}_rest_days"] = np.clip(own["rest"], *REST_RANGE)
+        out[f"{side}_short_week"] = (own["rest"] <= SHORT_WEEK_DAYS) * 1.0
+        out[f"{side}_points_matchup"] = (own["ppg"] + other["papg"]) / 2
+        out[f"{side}_pass_matchup"] = own["pass_epa"] + other["def_pass_epa_allowed"]
+        out[f"{side}_rush_matchup"] = own["rush_epa"] + other["def_rush_epa_allowed"]
+        out[f"{side}_yards_per_play_steady"] = own["yards_per_play"]
+    out["combined_pace"] = home["plays_per_game"] + away["plays_per_game"]
+    out["combined_pass_rate"] = (home["pass_rate"] + away["pass_rate"]) / 2
+    out["wind_x_pass_rate"] = wind * out["combined_pass_rate"]
+    out["dome_x_pass_rate"] = is_dome * out["combined_pass_rate"]
+    return out
 
 
 def build_team_log(master: pd.DataFrame) -> pd.DataFrame:
@@ -71,7 +123,7 @@ def build_team_log(master: pd.DataFrame) -> pd.DataFrame:
             *(master[f"{other}_{stat}"] for stat in ACTUAL),
             pd.Series(float(side == "home"), index=master.index),
             master[f"{side}_rest"], master[f"{side}_games_played"],
-            *(master[f"{side}_{stat}"] for stat in PREGAME),
+            *(master[f"{side}_{stat}"] for stat in PREGAME + ROSTER_FEATURES),
         ]
         rows = pd.concat(columns, axis=1, keys=TEAM_FEATURES).astype(float)
         for key in (GAME_ID, SEASON, WEEK):
@@ -103,10 +155,32 @@ def build_histories(log: pd.DataFrame, seq_len: int):
     return histories, sources
 
 
-def build_context(master: pd.DataFrame) -> np.ndarray:
-    differentials = [master[f"home_{stat}"] - master[f"away_{stat}"]
-                     for stat in DIFFERENTIALS]
-    return pd.concat([master[MATCHUP], *differentials], axis=1).to_numpy(float)
+def steady_stats(log: pd.DataFrame) -> pd.DataFrame:
+    """``STEADY`` for each row of the team log, from earlier games only.
+
+    A team's first row of a season holds its preseason figures.
+    """
+    columns = [f"pre_{stat}" for stat in STEADY]
+    preseason = log.groupby([TEAM, SEASON])[columns].transform("first")
+    out = steady(log[columns], preseason, log[["games_played"]].to_numpy())
+    return out.set_axis(STEADY, axis=1)
+
+
+def build_context(master: pd.DataFrame, log: pd.DataFrame, rows: dict) -> np.ndarray:
+    """``rows`` maps "home" and "away" to each game's row in ``log``."""
+    differentials = pd.DataFrame({
+        f"diff_{stat}": master[f"home_{stat}"] - master[f"away_{stat}"]
+        for stat in DIFFERENTIALS})
+    steady_log = steady_stats(log)
+    sides = []
+    for side in ("home", "away"):
+        values = steady_log.iloc[rows[side]].reset_index(drop=True)
+        for stat in ROSTER_FEATURES + ["rest"]:
+            values[stat] = master[f"{side}_{stat}"].astype(float)
+        sides.append(values)
+    derived = pd.DataFrame(matchup_features(*sides, master["wind"], master["is_dome"]))
+    return pd.concat([master[MATCHUP], differentials, derived],
+                     axis=1)[CONTEXT_FEATURES].to_numpy(float)
 
 
 def _scale_steps(scaler, steps, real):
@@ -130,7 +204,7 @@ def build_splits(master: pd.DataFrame, seq_len: int = SEQ_LEN):
 
     train = master[SEASON].isin(SPLIT_SEASONS["train"]).to_numpy()
     train_rows = np.concatenate([rows["home"][train], rows["away"][train]])
-    context = build_context(master)
+    context = build_context(master, log, rows)
     y_score = master[SCORE_TARGETS].to_numpy(float)
     y_box = master[BOX_TARGETS].to_numpy(float)
     scalers = {

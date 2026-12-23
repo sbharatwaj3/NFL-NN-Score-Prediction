@@ -157,6 +157,33 @@ def test_no_input_changes_when_the_future_changes(master):
                            after["test"]["home_seq"][~upto])
 
 
+def test_matchup_features_by_hand():
+    def side(base, rest):
+        return {**{stat: base for stat in prep.STEADY},
+                **{stat: 0.0 for stat in prep.ROSTER_FEATURES},
+                "ppg": base * 10, "papg": base * 20, "rest": rest}
+
+    out = prep.matchup_features(side(1.0, 4), side(2.0, 20), wind=10.0, is_dome=0)
+    assert set(out) == set(prep.MATCHUP_DERIVED)
+    assert out["home_points_matchup"] == (10 + 40) / 2
+    assert out["away_points_matchup"] == (20 + 20) / 2
+    assert out["home_pass_matchup"] == 1 + 2 and out["combined_pace"] == 3
+    assert (out["home_short_week"], out["away_short_week"]) == (1, 0)
+    assert (out["home_rest_days"], out["away_rest_days"]) == (4, 14)
+    assert out["wind_x_pass_rate"] == 15 and out["dome_x_pass_rate"] == 0
+
+
+def test_steady_stats_shrink_toward_the_preseason_figure(master):
+    log = prep.build_team_log(master)
+    steady = prep.steady_stats(log)
+    team = log[(log["team"] == "KC") & (log["season"] == 2022)]
+    start = team["pre_ppg"].iloc[0]
+    assert steady.loc[team.index[0], "ppg"] == pytest.approx(start)
+    fifth = team.iloc[4]
+    assert steady.loc[fifth.name, "ppg"] == pytest.approx(
+        (4 * team["points_scored"].iloc[:4].mean() + 6 * start) / 10)
+
+
 def test_context_uses_no_outcome_columns():
     names = prep.CONTEXT_FEATURES
     assert not set(names) & set(SCORE_TARGETS + BOX_TARGETS)

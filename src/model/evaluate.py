@@ -1,10 +1,16 @@
-"""Benchmark the trained GRU on the held-out 2024-2025 test seasons.
+"""Benchmark the trained model on the held-out 2024-2025 test seasons.
 
-V1's code is not in this repo, so its "combined error" formula is unconfirmed.
-The headline ``combined_error`` follows CLAUDE.md (spread error plus point
-differential error), read here as mean |margin error| + mean |total points
-error|. The other plausible readings are reported beside it, and every one is
-also computed for the Vegas closing line and a constant guess on the same games.
+Two "combined errors" are reported, and they are on different scales:
+
+* ``combined_error`` = mean |margin error| + mean |total points error|, this
+  project's headline figure since Phase 3.
+* ``v1_combined_error`` = the mean over games of
+  (|margin error| + |total points error|) / 2, exactly V1's "Spread+Differential
+  Average" (github.com/mihirkk23/nfl_predictor, MASTER_DATA.csv). It is half of
+  the first. V1's 14.5 and ESPN's ~11 are on THIS scale.
+
+V1 also counted "accuracy points": games whose averaged error is under 10. Its
+README says "<= 10", but its published charts only reproduce with a strict "<".
 
 Usage (from the repo root, after train.py):
     python src/model/evaluate.py
@@ -23,15 +29,21 @@ import pandas as pd
 import torch
 
 from src.data.clean_and_engineer import RAW_DIR
+from src.data.constants import TEAM_MAP
 from src.model.dataset import get_dataloaders, inverse_transform_predictions
-from src.model.extract_targets import BOX_STATS
+from src.model.extract_targets import BOX_STATS, BOX_TARGETS, SCORE_TARGETS
 from src.model.gru_model import load_checkpoint
 from src.model.prepare_nn_data import PROCESSED
 from src.model.train import CHECKPOINT
 
 REPORT = PROCESSED / "v2_eval_report.json"
-V1_COMBINED_ERROR, ESPN_COMBINED_ERROR = 14.5, 11.0
-PRIMARY = "margin_plus_total"
+BENCHMARKS = Path(__file__).resolve().parents[2] / "data" / "benchmarks"
+V1_DATA = BENCHMARKS / "v1_master_data.csv"
+PHASE3_PREDICTIONS = BENCHMARKS / "phase3_test_predictions.csv"
+V1_THRESHOLD = 10  # an averaged error strictly below this earns V1's point
+V1_SEASON, V1_WEEK = 2025, 11
+V1_COLUMNS = ["week", "matchup", "pred_away", "pred_home", "actual_away",
+              "actual_home", "total_error", "margin_error", "combined", "who", "win"]
 
 
 def score_metrics(predicted: np.ndarray, actual: np.ndarray) -> dict:
@@ -53,6 +65,7 @@ def score_metrics(predicted: np.ndarray, actual: np.ndarray) -> dict:
 
     mae = {"margin": np.abs(margin).mean(), "total": np.abs(total).mean(),
            "home": np.abs(error[:, 0]).mean(), "away": np.abs(error[:, 1]).mean()}
+    averaged = (np.abs(margin) + np.abs(total)) / 2
     metrics = {
         "games": len(actual),
         "win_accuracy": 100 * hits.mean() if len(hits) else float("nan"),
@@ -63,6 +76,8 @@ def score_metrics(predicted: np.ndarray, actual: np.ndarray) -> dict:
             "home_plus_away": mae["home"] + mae["away"],
             "margin_only": mae["margin"],
         },
+        "v1_combined_error": averaged.mean(),
+        "v1_within_10": 100 * (averaged < V1_THRESHOLD).mean(),
         "margin_mae": mae["margin"], "total_mae": mae["total"],
         "home_score_mae": mae["home"], "away_score_mae": mae["away"],
         "score_mae": np.abs(error).mean(),
@@ -131,6 +146,65 @@ def td_consistency(scores, box) -> dict:
     }
 
 
+def load_v1_games(path=V1_DATA) -> pd.DataFrame:
+    """V1's master sheet: each forecaster's prediction for each 2025 game.
+
+    "AI MODEL V2" and "V3" in it are later Gemini versions, not this project.
+    """
+    games = pd.read_csv(path)
+    games.columns = V1_COLUMNS
+    teams = games["matchup"].str.split("@", expand=True).apply(lambda c: c.str.strip())
+    codes = {**TEAM_MAP, "LAR": "LA"}
+    games["away"], games["home"] = teams[0].replace(codes), teams[1].replace(codes)
+    return games
+
+
+def v1_comparison(meta, guesses, actual, weeks=(V1_WEEK,)) -> dict:
+    """V1, the analysts and this project's models on the games V1 covered.
+
+    Each ESPN analyst is scored alone and "espn_average" is the mean of their
+    figures, which is how V1's README arrives at ~11.
+    """
+    sheet = load_v1_games()
+    sheet = sheet[sheet["week"].isin(weeks)]
+    row_of = {(meta["week"][i], meta["home_team"][i], meta["away_team"][i]): i
+              for i in range(len(meta["game_id"])) if meta["season"][i] == V1_SEASON}
+    out, rows = {}, None
+    for who, picks in sheet.groupby("who", sort=False):
+        mine = [row_of[key] for key in zip(picks["week"], picks["home"], picks["away"])]
+        if not np.array_equal(picks[["actual_home", "actual_away"]], actual[mine]):
+            raise ValueError(f"{who}: V1's final scores differ from ours")
+        if who == "AI MODEL V1":
+            rows = mine
+        elif who.startswith("AI MODEL"):
+            continue
+        out[who] = score_metrics(picks[["pred_home", "pred_away"]], actual[mine])
+    espn = [m for who, m in out.items() if who.endswith("ESPN")]
+    out["espn_average"] = {
+        k: float(np.mean([m[k] for m in espn])) for k in espn[0]
+        if k != "combined_error_variants"}
+    for name, values in guesses.items():
+        out[name] = score_metrics(values[rows], actual[rows])
+    return {"weeks": list(weeks), "games": [meta["game_id"][i] for i in rows],
+            "metrics": out}
+
+
+def paired_difference(new, old, actual, draws=5000) -> dict:
+    """How much ``new`` lowers the combined error against ``old``, game by game.
+
+    The 95% interval comes from resampling games.
+    """
+    def combined(predicted):
+        error = predicted - actual
+        return np.abs(error[:, 0] - error[:, 1]) + np.abs(error.sum(axis=1))
+
+    gain = combined(old) - combined(new)
+    rng = np.random.default_rng(0)
+    means = gain[rng.integers(0, len(gain), (draws, len(gain)))].mean(axis=1)
+    low, high = np.percentile(means, [2.5, 97.5])
+    return {"improvement": float(gain.mean()), "low": float(low), "high": float(high)}
+
+
 def week_table(meta, predicted, actual, season, week) -> list:
     rows = []
     for i, game_id in enumerate(meta["game_id"]):
@@ -165,8 +239,11 @@ def build_report(checkpoint_path=CHECKPOINT) -> dict:
     schedules = pd.read_parquet(RAW_DIR / "schedules.parquet")
     train_mean_score = train_loader.dataset.tensors["y_score_raw"].mean(0).numpy()
     train_mean_box = train_loader.dataset.tensors["y_box_raw"].mean(0).numpy()
+    phase3 = pd.read_csv(PHASE3_PREDICTIONS).set_index("game_id").loc[meta["game_id"]]
+    phase3_score = phase3[SCORE_TARGETS].to_numpy()
     guesses = {
-        "v2_gru": pred_score,
+        "v2_phase3_5": pred_score,
+        "v2_phase3": phase3_score,
         "vegas_closing_line": vegas_scores(meta["game_id"], schedules),
         "constant_train_mean": np.tile(train_mean_score, (len(actual_score), 1)),
     }
@@ -175,27 +252,25 @@ def build_report(checkpoint_path=CHECKPOINT) -> dict:
         return {name: score_metrics(values[mask], actual_score[mask])
                 for name, values in guesses.items()}
 
-    seasons, weeks = np.array(meta["season"]), np.array(meta["week"])
-    week_11 = (seasons == 2025) & (weeks == 11)
+    box = box_metrics(pred_box, actual_box, train_mean_box)
+    for stat, old in box_metrics(
+            phase3[BOX_TARGETS].to_numpy(), actual_box, train_mean_box).items():
+        box[stat]["phase3_mae"] = old["mae"]
+    seasons = np.array(meta["season"])
     return {
         "checkpoint": {"hyperparameters": checkpoint["hyperparameters"],
                        "best_epoch": checkpoint["best_epoch"],
                        "best_val": checkpoint["best_val"]},
-        "benchmarks": {
-            "v1_combined_error": V1_COMBINED_ERROR,
-            "espn_combined_error": ESPN_COMBINED_ERROR,
-            "primary_definition": PRIMARY,
-            "comparable_to_v1": False,
-            "note": "V1's formula, games and averaging are not in this repo. "
-                    "Do not compare combined_error with 14.5 until confirmed.",
-        },
         "test": compare(np.ones(len(seasons), bool)),
         "by_season": {str(s): compare(seasons == s) for s in sorted(set(seasons))},
-        "week_11_2025": {
-            "metrics": compare(week_11) if week_11.any() else {},
-            "games": week_table(meta, pred_score, actual_score, 2025, 11),
-        },
-        "box_score": box_metrics(pred_box, actual_box, train_mean_box),
+        "improvement_on_phase3": paired_difference(
+            pred_score, phase3_score, actual_score),
+        "v1_week_11": v1_comparison(meta, guesses, actual_score),
+        "v1_weeks_11_to_13": v1_comparison(
+            meta, guesses, actual_score, weeks=(11, 12, 13)),
+        "week_11_games": week_table(
+            meta, pred_score, actual_score, V1_SEASON, V1_WEEK),
+        "box_score": box,
         "score_td_consistency": {
             "predicted": td_consistency(pred_score, pred_box),
             "actual": td_consistency(actual_score, actual_box),
@@ -203,8 +278,9 @@ def build_report(checkpoint_path=CHECKPOINT) -> dict:
     }
 
 
-LABELS = {"v2_gru": "V2 GRU", "vegas_closing_line": "Vegas close",
-          "constant_train_mean": "Constant guess"}
+LABELS = {"v2_phase3_5": "V2 Phase 3.5", "v2_phase3": "V2 Phase 3",
+          "vegas_closing_line": "Vegas close",
+          "constant_train_mean": "Constant guess", "espn_average": "ESPN average"}
 
 
 def _comparison(title, metrics):
@@ -212,7 +288,8 @@ def _comparison(title, metrics):
     print(f"  {'':34s}" + "".join(f"{LABELS[n]:>16s}" for n in metrics))
     rows = [("Win accuracy (%)", "win_accuracy"),
             ("Combined error (margin + total)", "combined_error"),
-            ("  mean of margin and total", ("mean_of_margin_and_total",)),
+            ("V1 formula (half of the above)", "v1_combined_error"),
+            ("Games with V1 error under 10 (%)", "v1_within_10"),
             ("  home MAE + away MAE", ("home_plus_away",)),
             ("Spread (margin) MAE", "margin_mae"), ("Spread RMSE", "margin_rmse"),
             ("Total points MAE", "total_mae"), ("Total points RMSE", "total_rmse"),
@@ -224,38 +301,48 @@ def _comparison(title, metrics):
         print(f"  {label:34s}" + "".join(f"{v:16.2f}" for v in values))
 
 
+def _v1_table(title, comparison):
+    print(f"\n{title} ({len(comparison['games'])} games)")
+    print(f"  {'':18s}{'V1 formula':>12s}{'win score':>11s}{'error < 10':>12s}"
+          f"{'margin':>9s}{'total':>9s}")
+    for name, m in comparison["metrics"].items():
+        print(f"  {LABELS.get(name, name):18s}{m['v1_combined_error']:12.2f}"
+              f"{m['win_accuracy']:10.1f}%{m['v1_within_10']:11.1f}%"
+              f"{m['margin_mae']:9.2f}{m['total_mae']:9.2f}")
+
+
 def print_report(report):
-    games = report["test"]["v2_gru"]["games"]
+    games = report["test"]["v2_phase3_5"]["games"]
     _comparison(f"V2 BENCHMARK SUMMARY - test 2024-2025 ({games} games)",
                 report["test"])
     for season, metrics in report["by_season"].items():
-        _comparison(f"Season {season} ({metrics['v2_gru']['games']} games)", metrics)
+        _comparison(f"Season {season} ({metrics['v2_phase3_5']['games']} games)", metrics)
+    gain = report["improvement_on_phase3"]
+    print(f"\nCombined error, Phase 3 minus Phase 3.5: {gain['improvement']:.2f} "
+          f"(95% interval {gain['low']:.2f} to {gain['high']:.2f})")
 
-    week = report["week_11_2025"]
-    if week["games"]:
-        print("\nWeek 11, 2025 (away at home; points shown away-home)")
-        print(f"  {'game':14s}{'predicted':>14s}{'actual':>10s}{'winner':>8s}"
-              f"{'margin err':>12s}{'total err':>11s}")
-        for g in week["games"]:
-            mark = {True: "yes", False: "NO", None: "tie"}[g["winner_correct"]]
-            print(f"  {g['away'] + ' @ ' + g['home']:14s}"
-                  f"{g['pred_away']:8.1f}-{g['pred_home']:4.1f} "
-                  f"{g['actual_away']:6d}-{g['actual_home']:<3d}{mark:>6s}"
-                  f"{g['margin_error']:12.1f}{g['total_error']:11.1f}")
-        _comparison("Week 11, 2025 totals", week["metrics"])
+    print("\nV1 formula: mean of (|margin error| + |total error|) / 2")
+    _v1_table("V1's Week 11, 2025 slate", report["v1_week_11"])
+    _v1_table("V1's Weeks 11-13, 2025", report["v1_weeks_11_to_13"])
+
+    print("\nWeek 11, 2025 (away at home; points shown away-home)")
+    print(f"  {'game':14s}{'predicted':>14s}{'actual':>10s}{'winner':>8s}"
+          f"{'margin err':>12s}{'total err':>11s}")
+    for g in report["week_11_games"]:
+        mark = {True: "yes", False: "NO", None: "tie"}[g["winner_correct"]]
+        print(f"  {g['away'] + ' @ ' + g['home']:14s}"
+              f"{g['pred_away']:8.1f}-{g['pred_home']:4.1f} "
+              f"{g['actual_away']:6d}-{g['actual_home']:<3d}{mark:>6s}"
+              f"{g['margin_error']:12.1f}{g['total_error']:11.1f}")
 
     print("\nBox score MAE per team (test)")
     for stat, values in report["box_score"].items():
-        print(f"  {stat:12s}{values['mae']:8.2f}   constant guess "
-              f"{values['constant_guess_mae']:.2f}")
+        print(f"  {stat:12s}{values['mae']:8.2f}   Phase 3 {values['phase3_mae']:.2f}"
+              f"   constant guess {values['constant_guess_mae']:.2f}")
     print("\nScore minus 7 x (pass TD + rush TD), per team")
     for name, values in report["score_td_consistency"].items():
         print(f"  {name:10s} mean {values['mean_gap']:5.2f}  mean abs "
               f"{values['mean_abs_gap']:5.2f}  correlation {values['correlation']:.2f}")
-    benchmarks = report["benchmarks"]
-    print(f"\nReference: V1 {benchmarks['v1_combined_error']}, ESPN "
-          f"~{benchmarks['espn_combined_error']} combined error.\n"
-          f"{benchmarks['note']}")
 
 
 def main():

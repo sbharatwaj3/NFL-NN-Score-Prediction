@@ -33,7 +33,8 @@ UNDRAFTED_IMPACT, UNKNOWN_VETERAN_IMPACT = 0.05, 0.10
 ROUND_DEFAULTS = (0.50, 0.35, 0.25, 0.18, 0.13, 0.09, 0.06)
 # Per-game stats that the engine estimates from the points it simulates.
 MODELLED_STATS = ("off_epa_per_play", "off_success_rate", "pass_epa_per_play",
-                  "rush_epa_per_play", "turnovers_committed")
+                  "rush_epa_per_play", "turnovers_committed", "plays",
+                  "pass_rate", "yards_per_play")
 
 
 @lru_cache(maxsize=None)
