@@ -37,6 +37,12 @@ uses pooled cornerback-and-safety parameters for them.
   the share of knocks first listed Questionable (half) are assumed. The
   simulator settles Questionable players at 75% to play. Game rates are lowered
   so that a week's total matches history.
+- **Changed in Phase 4A.** The figures in this section are the original fit. An
+  onset is now any healthy week on the 53-man roster followed by a game missed
+  hurt, because that is who the simulator rolls. Questionable players who sat are
+  counted, COVID-list weeks are not, and 2015 is left out. Workload uses the
+  simulator's own preseason rating, and a quarterback's risk depends on whether
+  he starts. See `src/sim/calibrate_injuries.py`.
 - Position: RB 3.9%, LB 3.6%, QB 3.5% per game; CB highest (4.4%); K/P/LS 0.8%.
   "RBs and LBs get hurt more than QBs" barely holds.
 

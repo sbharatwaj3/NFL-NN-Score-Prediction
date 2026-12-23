@@ -109,6 +109,10 @@ announced quarterback and earlier snap counts) into
 .venv\Scripts\python src/sim/fit_event_models.py
 ```
 
+This uses data through 2023, so the 2024-2025 backtest stays unseen. To forecast
+later seasons with everything known, add `--through-season 2025 --output` and
+another file name, then load it with `EmpiricalEventEngine.from_file(path)`.
+
 To simulate with the fitted models, pass the engine to the simulator:
 
 ```python
@@ -167,7 +171,28 @@ the result:
 .venv\Scripts\python src/data/audit_sim_keys.py
 ```
 
-**13. Verify everything.** All tests should pass:
+**13. Check injuries against real seasons** (2016-2023), writing
+`data/processed/phase4a_injuries.json`. `--offset-check` also compares league
+scoring with and without the GRU's scoring anchor:
+
+```powershell
+.venv\Scripts\python src/sim/calibrate_injuries.py --offset-check
+```
+
+**14. Backtest the simulator** on 2024 and 2025, 200 simulations each, writing
+`data/processed/phase4a_backtest.json`, then draw the charts in
+`reports/phase4a/`. Do not tune on the result; use `--seasons 2023 --output
+some_file.json` to try things out:
+
+```powershell
+.venv\Scripts\python src/sim/backtest_2024_2025.py
+```
+
+```powershell
+.venv\Scripts\python src/sim/plot_phase4a.py
+```
+
+**15. Verify everything.** All tests should pass:
 
 ```powershell
 .venv\Scripts\python -m pytest -v

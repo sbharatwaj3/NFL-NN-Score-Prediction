@@ -103,3 +103,27 @@ def test_predictor_returns_valid_reproducible_scores_and_favours_the_better_team
     assert np.mean([h > a for h, a in scores]) > 0.8
     assert all(h != a for h, a in play(2, {"is_playoff": True}))
     assert 0 <= np.mean([h == a for h, a in scores]) < 0.01
+
+
+def test_a_replacement_earns_the_starters_rating_and_hands_the_job_back():
+    league = make_league()
+    team = league.teams["KC"]
+    backs = [p for p in team.roster if p.group == "RB"]  # 0.95, 0.75, 0.55, 0.35
+    before = [p.impact_rating for p in backs]
+    team.record_snaps()
+    assert [p.current_rating for p in backs] == pytest.approx([0.95, 0.75, 0.55, 0.35])
+
+    league.injure("KC", backs[0], 8)
+    fresh = team.lineup_missing("offense")
+    for _ in range(8):
+        team.record_snaps()
+    # Eight games in the starter's 0.95 role and one in his own, against a prior
+    # worth four games.
+    assert backs[1].current_rating == pytest.approx((5 * 0.75 + 8 * 0.95) / 13)
+    assert backs[0].current_rating == pytest.approx(0.95)
+    assert 0 < team.lineup_missing("offense") < fresh
+
+    backs[0].injury_status = "Healthy"
+    team.record_snaps()
+    assert backs[0].snap_games == 2 and backs[0].current_rating == pytest.approx(0.95)
+    assert [p.impact_rating for p in backs] == before

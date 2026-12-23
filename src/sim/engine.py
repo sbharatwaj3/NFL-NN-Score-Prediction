@@ -229,6 +229,7 @@ class SeasonSimulator:
                 team.losses += scored < allowed
                 team.ties += scored == allowed
             self._update_stats(team, scored, allowed)
+            team.record_snaps()
             team.stat_state["last_day"] = league.day_index
         self._record_meeting(home.head_coach, away.head_coach,
                              home_score, away_score)
@@ -378,6 +379,7 @@ class SeasonSimulator:
             player.years_exp += 1
             player.contract_years_left = max(player.contract_years_left - 1, 0)
             player.injury_status, player.injury_weeks_left = "Healthy", 0
+            player.snap_total, player.snap_games = 0.0, 0
             # Without this, rookies never turn into starters over long runs.
             if player.years_exp <= 2 and player.age <= 25:
                 player.impact_rating = round(min(0.95, player.impact_rating + 0.08), 3)

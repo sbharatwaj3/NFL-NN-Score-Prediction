@@ -57,14 +57,20 @@ class EmpiricalEventEngine(EventEngine):
         return cls(json.loads(path.read_text(encoding="utf-8")))
 
     # ------------------------------------------------------------- injuries
-    def injury_probability(self, player, in_game: bool) -> float:
-        """Chance this roll hurts the player, Questionable knocks included."""
+    def injury_probability(self, player, in_game: bool, starter=True) -> float:
+        """Chance this roll hurts the player, Questionable knocks included.
+
+        ``starter`` matters for quarterbacks only: backups hardly ever play.
+        """
         model = self.params["injuries"]
         fraction = model["practice_fraction"]
         # The fitted rate is for a whole week: one game plus the practices.
-        game = (model["base_rate"][rate_bucket(player.position)]
-                * np.interp(player.impact_rating, model["workload_points"],
-                            model["workload_multiplier"])
+        if player.group == "QB":
+            workload = 1.0 if starter else model["qb_backup_multiplier"]
+        else:
+            workload = np.interp(player.impact_rating, model["workload_points"],
+                                 model["workload_multiplier"])
+        game = (model["base_rate"][rate_bucket(player.position)] * workload
                 * np.interp(player.age, model["age_points"],
                             model["age_multiplier"])
                 / (1 + model["practice_days_per_week"] * fraction))
@@ -81,11 +87,15 @@ class EmpiricalEventEngine(EventEngine):
         in_game = league.activity == "game"
         events = []
         for code in playing_teams:
-            for player in league.teams[code].roster:
+            roster = league.teams[code].roster
+            starter = min((p for p in roster if p.group == "QB" and p.available),
+                          key=lambda p: (-p.impact_rating, p.player_id), default=None)
+            for player in roster:
                 # Out, IR and already-Questionable players are not rolled again.
                 if player.injury_status != "Healthy":
                     continue
-                if rng.random() >= self.injury_probability(player, in_game):
+                if rng.random() >= self.injury_probability(
+                        player, in_game, player is starter):
                     continue
                 if not in_game and rng.random() < model["questionable_share"]:
                     weeks = 0

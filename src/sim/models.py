@@ -36,6 +36,7 @@ STARTERS = {
                 "OL": (5, 1.0), "K": (1, 0.5)},
     "defense": {"DL": (4, 1.0), "LB": (3, 0.8), "DB": (5, 0.9)},
 }
+IMPACT_PRIOR_GAMES = 4  # weight of the preseason rating against this season's snaps
 INJURY_STATUSES = ("Healthy", "Questionable", "Out", "IR")
 IR_WEEKS = 8  # injuries at least this long go on injured reserve
 
@@ -53,10 +54,18 @@ class Player:
     years_exp: int = 0
     injury_day: int = 0
     injured_in_game: bool = False
+    snap_total: float = 0.0  # snap shares added up over this season's games
+    snap_games: int = 0
 
     @property
     def group(self) -> str:
         return POSITION_GROUPS.get(self.position, self.position)
+
+    @property
+    def current_rating(self) -> float:
+        """Impact updated with this season's snaps, as in roster_strength.py."""
+        return ((IMPACT_PRIOR_GAMES * self.impact_rating + self.snap_total)
+                / (IMPACT_PRIOR_GAMES + self.snap_games))
 
     @property
     def available(self) -> bool:
@@ -118,6 +127,27 @@ class Team:
     def win_pct(self) -> float:
         games = self.wins + self.losses + self.ties
         return (self.wins + 0.5 * self.ties) / games if games else 0.0
+
+    def lineup_missing(self, side: str) -> float:
+        """``lineup_missing`` for this roster as it stands now."""
+        return lineup_missing(
+            [(p.group, p.current_rating, p.available) for p in self.roster], side)
+
+    def record_snaps(self):
+        """Give out one game's snaps: the healthy move up the depth chart.
+
+        The roles are the ones the full roster would fill, so with everyone
+        healthy each player's rating stays where it is.
+        """
+        charts = {}
+        for player in sorted(self.roster,
+                             key=lambda p: (-p.impact_rating, p.player_id)):
+            charts.setdefault(player.group, []).append(player)
+        for chart in charts.values():
+            healthy = [p for p in chart if p.available]
+            for player, role in zip(healthy, chart):
+                player.snap_total += role.impact_rating
+                player.snap_games += 1
 
     def get_active_strength(self) -> dict:
         """Offense and defense of the best available lineup, 1.0 = reference."""
