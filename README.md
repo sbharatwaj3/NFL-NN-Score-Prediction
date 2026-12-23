@@ -125,13 +125,28 @@ column and size):
 .venv\Scripts\python src/model/prepare_nn_data.py
 ```
 
-**10. Print the player-ID audit** for the simulator (optional):
+**10. Train the GRU** on 2015-2022, stopping early on 2023. This writes
+`models/gru_best.pt` and `data/processed/training_history.json`. `--sweep` tries
+two hidden sizes and two learning rates and keeps the best (CPU is enough):
+
+```powershell
+.venv\Scripts\python src/model/train.py --sweep
+```
+
+**11. Benchmark it** on the held-out 2024-2025 seasons, writing
+`data/processed/v2_eval_report.json`:
+
+```powershell
+.venv\Scripts\python src/model/evaluate.py
+```
+
+**12. Print the player-ID audit** for the simulator (optional):
 
 ```powershell
 .venv\Scripts\python src/data/audit_sim_keys.py
 ```
 
-**11. Verify everything.** All tests should pass:
+**13. Verify everything.** All tests should pass:
 
 ```powershell
 .venv\Scripts\python -m pytest -v
@@ -176,6 +191,27 @@ train_loader, val_loader, test_loader, scalers, schema = get_dataloaders(
 - In `nn_master_games.parquet`, the box-score and `*_post_*` columns describe the
   game itself, so use them only as history for later games.
 
+## Simulating with the GRU
+
+```python
+from src.sim.gru_predictor import GRUScorePredictor
+
+predictor = GRUScorePredictor(league=league)  # loads real history before league.season
+sim = SeasonSimulator(league, rng, events=EmpiricalEventEngine.from_file(),
+                      predictor=predictor)
+
+home, away, box = predictor.predict_game_with_box(
+    league.teams["KC"], league.teams["BUF"], {}, rng)
+```
+
+- Use one predictor per simulated league: it keeps the league scoring level.
+- Injuries and that scoring level are handled by rule, not learned. See the notes
+  at the top of [gru_predictor.py](src/sim/gru_predictor.py).
+- The model was trained on 2015-2022, so backtests of those seasons are not
+  out of sample.
+- V1's "combined error" formula is not recorded here, so the benchmark's figure
+  should not be compared with V1's 14.5 until it is confirmed.
+
 ## Watch a season in the terminal
 
 A Retro Bowl style show of the simulator, after steps 1 to 8. It is a prototype,
@@ -191,6 +227,6 @@ such as `7`, to replay the same league. The keys are listed on screen.
 
 ## Troubleshooting
 
-- **Tests fail with `FileNotFoundError`:** run steps 1 to 9 first.
+- **Tests fail with `FileNotFoundError`:** run steps 1 to 11 first.
 - **`ModuleNotFoundError`:** use the `.venv` Python shown above, not your system
   Python.

@@ -94,6 +94,7 @@ class Team:
     strength_reference: dict | None = None  # value that counts as 1.0
     is_dome: bool = False
     climate: dict = field(default_factory=dict)  # month -> (temp, wind)
+    history: list = field(default_factory=list)  # recent games, for the GRU
 
     @property
     def win_pct(self) -> float:
