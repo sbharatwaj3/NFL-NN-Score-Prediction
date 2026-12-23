@@ -42,13 +42,15 @@ CARRYOVER_WEIGHT = 0.5  # share of last season kept; the rest is league mean
 
 INDOOR_ROOFS = ["dome", "closed"]
 INDOOR_TEMP, INDOOR_WIND = 70.0, 0.0
+# Highest genuine reading in 2015-2025 is 36 mph.
+MAX_WIND = 40.0
 
 PBP_TEAM_COLUMNS = [
     "posteam", "defteam", "fumbled_1_team", "fumbled_2_team",
     "fumble_recovery_1_team", "fumble_recovery_2_team",
 ]
 PBP_COLUMNS = [GAME_ID, "epa", "success", "pass", "rush", "interception",
-               "fumble_lost", *PBP_TEAM_COLUMNS]
+               "fumble_lost", "weather", *PBP_TEAM_COLUMNS]
 
 CONTEXT_COLUMNS = [
     GAME_ID, SEASON, WEEK, "game_type", "gameday", "home_team", "away_team",
@@ -64,6 +66,29 @@ def standardize_teams(frame, columns):
     for column in columns:
         frame[column] = frame[column].replace(TEAM_MAP)
     return frame
+
+
+def use_game_reports(games, pbp):
+    """Take temp and wind from the written game report wherever it has them.
+
+    The schedule's numbers are missing or wrong for many 2021-2023 games.
+    """
+    reports = pbp.dropna(subset=["weather"]).drop_duplicates(GAME_ID)
+    report = games[GAME_ID].map(reports.set_index(GAME_ID)["weather"]).astype("string")
+    temp = report.str.extract(r"Temp:\s*(-?\d+)")[0].astype(float)
+    # The first number is the sustained speed; any second one is gusts.
+    wind_text = report.str.extract(r"Wind:(.*)")[0]
+    wind = wind_text.str.extract(r"(\d+)")[0].astype(float)
+    calm = wind_text.str.contains("calm", case=False).fillna(False).astype(bool)
+    wind = wind.mask(wind.isna() & calm, 0.0)
+
+    games = games.copy()
+    games["temp"] = temp.fillna(games["temp"].astype(float))
+    games["wind"] = wind.fillna(games["wind"].astype(float))
+    # A dropped decimal point ("71 mph" was 7.1). Both known cases, 2016_13_NYG_PIT
+    # and 2023_13_SF_PHI, agree with a weather archive once divided by ten.
+    games["wind"] = games["wind"].mask(games["wind"] > MAX_WIND, games["wind"] / 10)
+    return games
 
 
 def clean_weather(games):
@@ -224,7 +249,7 @@ def completed_games(schedules):
 def build_dataset(schedules, pbp, warmup_schedules, warmup_pbp):
     games = completed_games(schedules)
     games["is_neutral"] = (games["location"] == "Neutral").astype(int)
-    games = clean_weather(games)
+    games = clean_weather(use_game_reports(games, pbp))
     games[TARGET_COLUMNS] = games[TARGET_COLUMNS].astype(int)
 
     baseline = team_game_stats(
