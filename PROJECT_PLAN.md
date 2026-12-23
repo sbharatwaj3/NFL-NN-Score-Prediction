@@ -1,0 +1,101 @@
+# NFL AI Prediction Engine (V2) — Technical Architecture & Build Plan
+
+## Project Overview
+
+V2 replaces the V1 Gemini 2.5 Flash prompt-based baseline (which matched ESPN analysts on win accuracy but had a 14.5 combined error due to blowout variance) with a **PyTorch Time-Series Neural Network (GRU)** paired with a **pure-Python Day-by-Day Monte Carlo NFL Season Simulation Engine**.
+
+## Key Architectural Decisions
+
+* **GRU vs. LSTM:** Both GRU and LSTM maintain memory across time steps (weeks/seasons) using gating mechanisms to prevent vanishing and exploding gradients. A GRU uses 2 gates instead of 3, resulting in fewer parameters, faster training, and less overfitting on NFL-sized datasets, making it the default choice.
+* **Daily Loop vs. SimPy:** SimPy is designed for continuous-time queuing systems. A pure Python day-by-day loop (Monday–Sunday inside each week) cleanly models midweek events (Tuesday retirements/trades, Wednesday–Friday injury reports, Thursday Night Football, Sunday slates) while running significantly faster and staying easier to debug.
+* **Monte Carlo & Injury Modeling:** Instead of modeling individual body-part injuries, bucket injuries into severity tiers (`0: Healthy`, `1: 1–2 Weeks`, `2: 3–6 Weeks`, `3: Season-Ending IR`) using a categorical distribution conditioned on position, age, and workload. The Monte Carlo runner executes the full season simulator $N$ times (e.g., $N = 1000$) with different random seeds to produce full probability distributions of team wins and scores.
+* **Head Coach Record Significance:** Testing a coach's head-to-head record against $0.500$ uses a binomial test ($H_0: p = 0.50$). Because NFL head-to-head sample sizes are small, pair this with Bayesian shrinkage (Beta-Binomial prior: $\frac{\text{wins} + 3}{\text{games} + 6}$) so strong outliers get a meaningful boost while small/even records stay near neutral.
+* **Training Loss vs. Evaluation Metrics:** Train the neural network using Huber Loss (behaves like MSE for normal games but dampens sensitivity to extreme blowouts, directly addressing V1 blowout variance). Keep **Win Accuracy (%)** and **Combined Error (Spread + Point Differential)** as the primary evaluation benchmarks.
+* **Strict Anti-Leakage Rule:** All rolling team stats, EWMA momentum features, and coach H2H records must be computed strictly chronologically using only prior games. Feature scalers must be fit on the training split only.
+
+---
+
+## Detailed Step-by-Step Build Plan (2-Person Parallel Execution)
+
+### Phase 1: Data Pipeline & Feature Engineering (Completed)
+
+**Goal:** Produce a clean, normalized, leak-free dataset where every row represents a `(Season, Week, Home_Team, Away_Team)` matchup.
+
+1. **Historical Pull & Advanced Metrics (Person A — `phase1-data-pull`)**
+   * Pull 2015–2025 play-by-play, schedules, weekly rosters, contracts, injuries, snap counts, trades, and draft picks via `nflreadpy`.
+   * Standardize relocated team abbreviations (`OAK -> LV`, `SD -> LAC`, `STL -> LA`) and clean indoor/missing weather.
+   * Compute strictly pre-game rolling team stats (EPA/play, success rate, PPG, points allowed) and EWMA momentum (3- and 5-game spans).
+2. **Org Hierarchy & Coach Matchup Features (Person B — `phase1-org-features`)**
+   * Build `data/org_archetypes.csv` encoding Head Coaches, GMs, and Owner archetypes (`1–3` tiers).
+   * Implement `src/data/coach_h2h.py` computing chronological H2H records, Beta-Binomial shrinkage ($\frac{\text{wins} + 3}{\text{games} + 6}$), and binomial significance flags.
+3. **Sync Point 1 (GitHub Merge):** Merge into `main` on standardized join keys (`season`, `week`, `game_id`, `team`).
+
+### Phase 2: The Day-by-Day Simulation Engine (Current Phase)
+
+**Goal:** Build a pure-Python state machine that simulates a full 18-week NFL season day by day, including a 14-team playoff bracket and offseason rollovers, with a pluggable score predictor and structured event log.
+
+1. **Core Calendar & State Machine (Person A — `phase2-sim-engine`)**
+   * Build `Player`, `Team` (with dynamic `get_active_strength()`), `Game`, `SimEvent`, and `LeagueState` in `src/sim/models.py`.
+   * Build the nested loop in `src/sim/engine.py`: `Season` $\rightarrow$ `Week (1–18)` $\rightarrow$ `Day (Mon–Sun)` $\rightarrow$ `Playoffs` $\rightarrow$ `Offseason`:
+     * **Mon:** Recovery ticks (decrement `injury_weeks_left`), MNF execution, standings/stats update.
+     * **Tue:** Midweek retirement rolls, depth signings, pre-deadline trade rolls (Weeks 1–8).
+     * **Wed:** Practice injury rolls.
+     * **Thu:** Practice injury rolls + Thursday Night Football + in-game injury rolls.
+     * **Fri:** Final game-status designations (`Questionable` resolved to `Healthy` or `Out`).
+     * **Sat:** Roster lock / prep.
+     * **Sun:** Main slate execution + in-game injury rolls + standings/stats update.
+     * **Playoffs:** 14-team bracket (Wild Card, Divisional, Conference, Super Bowl).
+     * **Offseason:** Age players `+1`, decrement contracts, run offseason retirements, lightweight re-signing/free agency, rookie draft, and next-season schedule generation.
+   * Define `src/sim/events_interface.py` (with `StubEventEngine`) and `src/sim/predictor.py` (with `BaselineScorePredictor` placeholder until Phase 4).
+2. **Probabilistic Event Module (Person B — `phase2-prob-events`)**
+   * Fit empirical parameters once from `data/raw/` into `data/processed/event_params.json` (`src/sim/fit_event_models.py`) for fast Monte Carlo loading:
+     * **Injury Tier Probabilities:** 4-tier categorical model conditioned on position bucket, age, and workload/snap share (with lower practice-day scaling).
+     * **Trade Probability:** Weeks 1–8 only, weighted by losing record (`< .400`), expiring contract (`contract_years_left == 1`), and `gm_aggressiveness_tier`.
+     * **Retirement Probability:** Logistic curve by `age` and `position` (full curve in offseason, rare fraction midweek).
+     * **Rookie Draft:** 7-round draft class generation based on historical positional frequencies and round-anchored `impact_rating` with variance.
+   * Implement `EmpiricalEventEngine` conforming to `src/sim/events_interface.py` (`roll_injuries`, `roll_trades`, `roll_retirements`, `run_rookie_draft`) using a passed-in `np.random.Generator` for determinism.
+3. **Sync Point 2 (GitHub Merge):**
+   * Plug `EmpiricalEventEngine` into `SeasonSimulator`.
+   * Run a deterministic 3-season dry run verifying roster validity, injury recovery, offseason rollovers, and `SimEvent` logging.
+
+### Phase 3: PyTorch GRU/LSTM Score Predictor
+
+**Goal:** Train the neural network on real historical data to map a sequence of team-week states to `[Home_Score, Away_Score]`.
+
+1. **Sequence Dataset & DataLoader (Person A)**
+   * Structure inputs as 3D tensors: `(batch_size, sequence_length, num_features)` feeding the last 8–16 weeks of each team's state.
+   * Split chronologically to prevent leakage: **Train:** 2015–2022, **Validation:** 2023, **Test:** 2024–2025.
+2. **Model Architecture & Training Loop (Person B)**
+   * Build a PyTorch `nn.Module` using a 2-layer GRU followed by `LayerNorm`, `Dropout`, and a linear head outputting `[Home_Score, Away_Score]`.
+   * Apply Xavier/Orthogonal initialization, gradient clipping (`max_norm=1.0`), and `AdamW` optimizer.
+   * Train with Huber Loss; evaluate on Win Accuracy (%) and Combined Error (Spread + Point Differential).
+3. **Sync Point 3 (GitHub Merge):** Tune hyperparameters and benchmark V2 directly against the V1 Week 11 / 2025 baseline.
+
+### Phase 4: Historical Calibration & Monte Carlo Rollouts
+
+**Goal:** Validate the simulator against real NFL history, then plug the trained GRU into `ScorePredictor` for multi-year forecasting.
+
+1. **Historical Backtest & Calibration (Person A)**
+   * Seed the simulator with 2018–2019 rosters and simulate 3 seasons forward (100+ Monte Carlo runs).
+   * Compare simulated scoring, injury volume, trades, and win-total spreads against actual 2019–2021 NFL stats; tune `event_params.json` as needed.
+2. **Monte Carlo Runner & Stress Tests (Person B)**
+   * Build `run_monte_carlo(n_sims=1000, n_years=3)` using `multiprocessing` or batched GPU inference.
+   * **3-Year Forecast (2027–2029):** Aggregate franchise win distributions and confidence intervals.
+   * **10-Year Stress Test (to 2036):** Plot league-wide PPG and score variance by year to verify the model does not drift or hallucinate.
+3. **Sync Point 4 (GitHub Merge):** Generate V1 vs. V2 benchmark charts, 3-year win distributions, and 10-year drift plots.
+
+### Phase 5 (Joint Deliverable): Retro Bowl-Style Terminal Animation
+
+**Goal:** Build an interactive, retro-styled terminal UI (using Python `rich` or `textual`) that consumes the simulator's structured `SimEvent` log in real time.
+
+* Live ASCII football field / drive visualization and scoreboard for featured games.
+* Scrolling midweek news ticker (injuries, practice reports, Tuesday trades, surprise retirements, draft picks).
+* Season standings and playoff bracket view.
+* Built jointly by both developers as a clean visual layer on top of `SeasonSimulator` without modifying core simulation math.
+
+---
+
+## Stretch Goals (Post-V2 Core)
+
+* **Playoff-Specific Module:** Separate postseason weighting layer scaling up Head Coach and player-vs-player matchup weights while zeroing out Owner impact.
+* **Web Evaluation Dashboard:** Lightweight browser UI displaying V1 vs. V2 error breakdowns, sensitivity plots, and 3-year franchise win rankings.

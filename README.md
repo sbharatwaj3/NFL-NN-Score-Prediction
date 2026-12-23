@@ -1,7 +1,7 @@
 # NFL-NN-Score-Prediction (V2)
 
 A PyTorch GRU NFL score predictor combined with a day-by-day Monte Carlo season
-simulator. See the [build plan](docs/nfl_ai_prediction_engine_v2_plan.md) for the
+simulator. See the [build plan](PROJECT_PLAN.md) for the
 full design and [CLAUDE.md](CLAUDE.md) for project rules (anti-leakage, join
 keys, Git workflow).
 
