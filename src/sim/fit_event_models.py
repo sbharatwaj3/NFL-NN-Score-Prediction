@@ -5,10 +5,10 @@ Injury lengths are in calendar weeks (byes included), the unit the simulator
 counts in. ``DB`` parameters pool cornerbacks and safeties.
 
 Usage (from the repo root, after fetch_nfl_data.py):
-    python src/sim/fit_event_models.py [--through-season 2025]
+    python src/sim/fit_event_models.py [--through-season 2023]
 
-``--through-season`` ignores everything later, so a backtest that starts in
-2019 can be fitted on data through 2018 only.
+``--through-season`` ignores everything later. The default stops before the
+2024-2025 backtest seasons.
 """
 
 import argparse
@@ -25,6 +25,7 @@ import pandas as pd
 from src.data.constants import SEASONS, TEAM_MAP
 from src.data.rookie_impact import (
     DRAFT_TEAM_MAP, capital_bucket, rookie_seasons, with_warmup)
+from src.data.roster_strength import BACKFILLED_SEASON, preseason_impacts
 from src.sim.engine import QUESTIONABLE_PLAYS
 from src.sim.positions import POSITIONS, position_bucket
 
@@ -32,6 +33,8 @@ ROOT = Path(__file__).resolve().parents[2]
 RAW_DIR = ROOT / "data" / "raw"
 ARCHETYPES = ROOT / "data" / "org_archetypes.csv"
 OUTPUT = ROOT / "data" / "processed" / "event_params.json"
+
+THROUGH_SEASON = 2023  # later seasons are held out for the Phase 4 backtest
 
 # "DB" is a pooled entry for players not labelled cornerback or safety.
 POOLS = {b: (b,) for b in POSITIONS} | {"DB": ("CB", "S")}
@@ -41,6 +44,7 @@ PRACTICE_FRACTION = 0.12  # practice-day rate as a share of the game-day rate
 PRACTICE_TIERS = [0.80, 0.15, 0.05]  # tiers 1, 2, 3 for a practice injury
 PRACTICE_DAYS_PER_WEEK = 2
 QUESTIONABLE_SHARE = 0.5  # share of practice knocks first listed Questionable
+COVID_CODES = ("R59", "R62")  # nflverse reserve codes used in 2020-21 only
 UNCENSORED_GAMES = 7  # games needed after an onset to see how long it lasts
 
 WORKLOAD_EDGES = [-0.01, 0.2, 0.4, 0.6, 0.8, 1.01]
@@ -104,58 +108,73 @@ def season_loads(snaps: pd.DataFrame) -> pd.Series:
             .to_numpy()).clip(upper=1)
 
 
-def injury_exposures(rosters, snaps, injuries) -> pd.DataFrame:
-    """One row per regular-season game played, and what happened next.
+def with_ratings(rosters: pd.DataFrame) -> pd.DataFrame:
+    """Usable seasons, with the ``rating`` the simulator starts players from."""
+    ids = (rosters.dropna(subset=["gsis_id", "pfr_id"])
+           .drop_duplicates("gsis_id").set_index("gsis_id")["pfr_id"])
+    rosters = rosters[rosters["season"] != BACKFILLED_SEASON]
+    rosters = rosters.assign(
+        pfr_id=rosters["pfr_id"].fillna(rosters["gsis_id"].map(ids)))
+    return rosters.assign(rating=pd.concat(
+        [preseason_impacts(season, rows) for season, rows in rosters.groupby("season")]))
 
-    An onset is a game played followed by a team game missed while on a
-    reserve list or listed Out or Doubtful. The injury report alone would miss
-    injured-reserve players, who drop off it.
+
+def mark_injured(rosters, injuries, snaps) -> pd.DataFrame:
+    """Regular-season roster rows with ``on_53``, ``reserve`` and ``hurt``.
+
+    Hurt means on a reserve list, listed Out or Doubtful, or listed Questionable
+    and then not used. COVID-list weeks are neither healthy nor hurt.
     """
-    rosters = rosters[rosters["game_type"] == "REG"]
-    injuries = injuries[injuries["game_type"] == "REG"].astype(
+    rows = rosters[(rosters["game_type"] == "REG") & rosters["gsis_id"].notna()].copy()
+    listed = injuries[injuries["game_type"] == "REG"].astype(
         {"season": int, "week": int})
 
     def keys(frame):
-        return set(zip(frame["gsis_id"], frame["season"], frame["week"]))
+        return set(zip(frame["season"], frame["week"], frame["gsis_id"]))
 
-    reserve = keys(rosters[rosters["status"] == "RES"])
-    ruled_out = keys(injuries[injuries["report_status"].isin(["Out", "Doubtful"])])
-    still_hurt = (reserve | ruled_out
-                  | keys(rosters[rosters["status"] == "INA"])
-                  | keys(injuries[injuries["report_status"] == "Questionable"]))
+    ruled_out = keys(listed[listed["report_status"].isin(["Out", "Doubtful"])])
+    sat_out = keys(listed[listed["report_status"] == "Questionable"]) - keys(snaps)
+    row_keys = list(zip(rows["season"], rows["week"], rows["gsis_id"]))
+    covid = rows["status_description_abbr"].isin(COVID_CODES)
+    rows["on_53"] = rows["status"].isin(["ACT", "INA"])
+    rows["reserve"] = rows["status"].isin(["RES", "PUP"]) & ~covid
+    rows["hurt"] = rows["reserve"] | (
+        rows["on_53"] & np.array([k in ruled_out or k in sat_out for k in row_keys], bool))
+    return rows
+
+
+def injury_exposures(rosters, snaps, injuries) -> pd.DataFrame:
+    """One row per healthy week on the 53-man roster, and what happened next.
+
+    That is exactly who the simulator rolls: scratches and backups included. An
+    onset is a healthy week followed by a team game missed hurt. A player who is
+    not on the team for its next game (cut, traded, COVID list) is not counted.
+    ``rosters`` needs ``rating``, the impact the simulator would give him.
+    """
+    rows = mark_injured(rosters, injuries, snaps)
     team_weeks = (snaps.groupby(["season", "team"])["week"]
                   .apply(lambda w: sorted(w.unique())).to_dict())
-    share_of = dict(zip(zip(snaps["gsis_id"], snaps["season"], snaps["week"]),
-                        snaps["share"]))
-
-    rows = []
-    for (player, season, team), games in snaps.groupby(["gsis_id", "season", "team"]):
+    rows = rows[rows["on_53"] | rows["hurt"]]
+    out = []
+    for (player, season, team), spell in rows.groupby(["gsis_id", "season", "team"]):
         weeks = team_weeks[(season, team)]
-        appeared = set(games["week"])
-        earlier: list[float] = []
+        hurt = dict(zip(spell["week"], spell["hurt"]))
+        ends_on_reserve = weeks[-1] in set(spell.loc[spell["reserve"], "week"])
+        rating = spell["rating"].iloc[0]
         for n, week in enumerate(weeks[:-1]):
-            if week not in appeared:
+            if hurt.get(week, True) or weeks[n + 1] not in hurt:
                 continue
-            # Workload comes from earlier games: an injury cuts its own game short.
-            workload = float(np.mean(earlier[-4:])) if earlier else np.nan
-            earlier.append(share_of[(player, season, week)])
-            following = (player, season, weeks[n + 1])
-            onset = following not in share_of and (
-                following in reserve or following in ruled_out)
             missed, last_missed = 0, week
-            if onset:
-                for later in weeks[n + 1:]:
-                    key = (player, season, later)
-                    if key in share_of or key not in still_hurt:
-                        break
-                    missed, last_missed = missed + 1, later
+            for later in weeks[n + 1:]:
+                if not hurt.get(later, False):
+                    break
+                missed, last_missed = missed + 1, later
             remaining = len(weeks) - n - 1
-            season_ending = (missed == remaining
-                             and (player, season, weeks[-1]) in reserve)
-            rows.append((player, season, workload, onset, missed,
-                         last_missed - week, season_ending, remaining))
-    return pd.DataFrame(rows, columns=[
-        "gsis_id", "season", "workload", "onset", "missed", "weeks_out",
+            out.append((player, season, week, rating, missed > 0, missed,
+                        last_missed - week,
+                        ends_on_reserve and missed == remaining, remaining))
+    return pd.DataFrame(out, columns=[
+        "gsis_id", "season", "week", "rating", "onset", "missed", "weeks_out",
         "season_ending", "remaining"])
 
 
@@ -174,20 +193,39 @@ def _relative(values: pd.Series, groups: pd.Series, count: int) -> list[float]:
     return (means / values.mean()).fillna(1.0).tolist()
 
 
-def fit_injuries(exposures, info) -> dict:
-    """Position base rates with smooth workload and age multipliers."""
+def starting_quarterbacks(schedules) -> set:
+    """(season, week, gsis_id) of every announced starter."""
+    return {key for side in ("home", "away") for key in
+            schedules[["season", "week", f"{side}_qb_id"]].itertuples(
+                index=False, name=None)}
+
+
+def fit_injuries(exposures, info, starters) -> dict:
+    """Position base rates with smooth workload and age multipliers.
+
+    A quarterback's risk goes with starting, not with his rating: ``starters``
+    holds (season, week, gsis_id), and his base rate is a starter's.
+    """
     data = exposures.merge(
         info[["gsis_id", "season", "bucket", "age"]], on=["gsis_id", "season"])
     data["onset"] = data["onset"].astype(float)
 
-    workload_band = pd.cut(data["workload"], WORKLOAD_EDGES, labels=False)
+    workload_band = pd.cut(data["rating"], WORKLOAD_EDGES, labels=False)
     age_band = pd.cut(data["age"], AGE_EDGES, labels=False)
-    workload = _relative(data["onset"], workload_band, 5)
+    is_qb = data["bucket"] == "QB"
+    workload = _relative(data["onset"][~is_qb], workload_band[~is_qb], 5)
+    started = pd.Series([k in starters for k in zip(
+        data["season"], data["week"], data["gsis_id"])], index=data.index)
+    backup = 1.0
+    if data["onset"][is_qb & started].sum():
+        backup = float(data["onset"][is_qb & ~started].mean()
+                       / data["onset"][is_qb & started].mean())
     age = _relative(data["onset"], age_band, 5)
     # Older survivors are a filtered group; do not let risk fall with age.
     age = np.maximum.accumulate(age).tolist()
 
-    weight = (np.array(workload)[workload_band.fillna(2).astype(int)]
+    band = workload_band.fillna(2).astype(int)
+    weight = (np.where(is_qb, np.where(started, 1.0, backup), np.array(workload)[band])
               * np.array(age)[age_band.fillna(1).astype(int)])
     totals = data.assign(weight=weight).groupby("bucket")[["onset", "weight"]].sum()
     base = {}
@@ -233,6 +271,7 @@ def fit_injuries(exposures, info) -> dict:
         "questionable_miss": 1 - QUESTIONABLE_PLAYS,
         "workload_points": [0.1, 0.3, 0.5, 0.7, 0.9],
         "workload_multiplier": workload,
+        "qb_backup_multiplier": backup,
         "age_points": AGE_POINTS,
         "age_multiplier": age,
         "tier_probs_game": tiers,
@@ -475,10 +514,11 @@ def fit(tables, picks, draft_snaps, archetypes, through) -> dict:
     snaps = snaps_with_ids(tables["snap_counts"], tables["rosters_weekly"])
     loads = season_loads(snaps)
     exposures = injury_exposures(
-        tables["rosters_weekly"], snaps, tables["injuries"])
+        with_ratings(tables["rosters_weekly"]), snaps, tables["injuries"])
     return {
         "through_season": through,
-        "injuries": fit_injuries(exposures, info),
+        "injuries": fit_injuries(exposures, info,
+                                 starting_quarterbacks(tables["schedules"])),
         "trades": fit_trades(tables, info, loads, archetypes, through),
         "retirements": fit_retirements(tables, info, loads, through),
         "draft": fit_draft(picks, draft_snaps, info, through),
@@ -487,7 +527,7 @@ def fit(tables, picks, draft_snaps, archetypes, through) -> dict:
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--through-season", type=int, default=SEASONS[-1])
+    parser.add_argument("--through-season", type=int, default=THROUGH_SEASON)
     parser.add_argument("--output", type=Path, default=OUTPUT)
     args = parser.parse_args(argv)
     if args.through_season < SEASONS[0] + 3:

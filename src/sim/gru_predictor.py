@@ -41,7 +41,6 @@ from src.model.prepare_nn_data import (
     DIFFERENTIALS, MASTER, PREGAME, SCALERS, SCHEMA, STEADY, TEAM_FEATURES,
     build_team_log, matchup_features, steady)
 from src.model.train import CHECKPOINT
-from src.sim.models import lineup_missing
 from src.sim.predictor import ScorePredictor
 
 OVERTIME_CHANCE = 0.94  # share of level games that overtime settles
@@ -163,10 +162,9 @@ class GRUScorePredictor(ScorePredictor):
                      for p in (starter, quarterbacks[0])]
             delta = (self._usual_qb_delta if None in known
                      else known[0] - known[1])
-        players = [(p.group, p.impact_rating, p.available) for p in team.roster]
         return {"qb_out": float(changed), "qb_delta": delta,
-                "off_missing": lineup_missing(players, "offense"),
-                "def_missing": lineup_missing(players, "defense")}
+                "off_missing": team.lineup_missing("offense"),
+                "def_missing": team.lineup_missing("defense")}
 
     def _matchup_side(self, team, rest) -> dict:
         """One team's inputs to ``matchup_features``."""

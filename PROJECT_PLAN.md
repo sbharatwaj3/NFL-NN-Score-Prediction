@@ -94,6 +94,15 @@ V2 replaces the V1 Gemini 2.5 Flash prompt-based baseline (which matched ESPN an
    * **10-Year Stress Test (to 2036):** Plot league-wide PPG and score variance by year to verify the model does not drift or hallucinate.
 3. **Sync Point 4 (GitHub Merge):** Generate V1 vs. V2 benchmark charts, 3-year win distributions, and 10-year drift plots.
 
+### Phase 4A: Injury Calibration & 2024–2025 Backtest (`phase4a-calibration`)
+
+Injuries were fitted on 2016–2023 only; 2024–2025 was scored once, 200 simulations per season, after every setting was final.
+
+1. **Injuries:** the simulator hurt too few players but made each absence cost too much, because backups never gained rating by playing. Real / before / after: Out/IR per team-week 9.4 / 7.2 / 8.6, player-games missed per team 159 / 122 / 146, starting QB games 78 / 67 / 83, offensive lineup missing 5.9% / 6.8% / 6.7%.
+2. **Scoring anchor stays on:** without it, ten-year runs average 21.2 points per team (20.8 before calibration) against the 22.9 training mean.
+3. **Backtest (simulated / actual):** 2024 PPG 22.5 / 22.9, margin 11.7 / 11.2, win-total SD 3.0 / 3.6; 2025 PPG 22.6 / 23.0, margin 11.7 / 11.2, SD 3.0 / 3.4. Over 64 team-seasons, 53% fell inside the 50% range and 84% inside the 90% range (a perfect simulator would score about 61% and 93%, as wins are whole numbers). Win MAE 2.72 (always 8.5: 3.00), r 0.39, playoff Brier 0.225 (constant: 0.246).
+4. **Known limits:** extreme seasons happen more often than simulated; multi-year runs start every later season with nobody on reserve.
+
 ### Phase 5 (Joint Deliverable): Retro Bowl-Style Terminal Animation
 
 **Goal:** Build an interactive, retro-styled terminal UI (using Python `rich` or `textual`) that consumes the simulator's structured `SimEvent` log in real time.

@@ -24,6 +24,7 @@ PARAMS = {
         "questionable_share": 0.5, "questionable_miss": 0.25,
         "base_rate": {b: 0.5 for b in BUCKETS},
         "workload_points": [0.0, 1.0], "workload_multiplier": [0.5, 1.5],
+        "qb_backup_multiplier": 0.1,
         "age_points": [20, 40], "age_multiplier": [1.0, 1.0],
         "tier_probs_game": {b: [0, 0, 1] for b in BUCKETS},
         "tier_probs_practice": [1, 0, 0],
@@ -98,13 +99,34 @@ def test_unspecified_defensive_backs_have_their_own_rates():
 
 def test_game_and_practices_add_up_to_the_weekly_rate():
     league = make_league()
-    player = league.teams["KC"].roster[0]
+    player = next(p for p in league.teams["KC"].roster if p.group == "WR")
     player.impact_rating = 0.5
     game = engine().injury_probability(player, in_game=True)
     practice = engine().injury_probability(player, in_game=False)
     # Of practice knocks, half are Questionable and a quarter of those miss.
     costing_a_game = practice * (0.5 + 0.5 * 0.25)
     assert game + 2 * costing_a_game == pytest.approx(0.5)
+
+
+def test_quarterback_risk_depends_on_starting_not_on_rating():
+    league = make_league()
+    rookie, veteran = [p for p in league.teams["KC"].roster if p.group == "QB"][:2]
+    rookie.impact_rating = 0.1
+    chance = engine().injury_probability
+    assert chance(rookie, True) == pytest.approx(0.5 / 1.2)
+    assert chance(veteran, True, starter=False) == pytest.approx(0.05 / 1.2)
+
+    # The backup takes over the risk along with the job.
+    def quarterbacks_hurt():
+        hurt = engine(injuries={"base_rate": {b: 1.2 * (b == "QB") for b in BUCKETS},
+                                "qb_backup_multiplier": 0.0})
+        league.activity = "game"
+        return [e.payload["player_id"]
+                for e in hurt.roll_injuries(league, "Sun", ["KC"], rng())]
+
+    rookie.impact_rating = 0.99
+    assert quarterbacks_hurt() == [rookie.player_id]
+    assert quarterbacks_hurt() == [veteran.player_id]
 
 
 def test_only_listed_teams_get_hurt_and_the_length_suits_the_setting():
@@ -225,27 +247,60 @@ def test_logistic_fit_recovers_a_known_curve():
     assert intercept == pytest.approx(-12, abs=0.3)
 
 
-def test_injury_episodes_count_reserve_players_and_calendar_weeks():
-    """x leaves in week 1 for injured reserve, never appearing on the injury
-    report, and the team has a bye in week 3; y is a healthy scratch."""
-    snaps = pd.DataFrame(
-        [("x", 2020, "KC", 1, 1.0), ("y", 2020, "KC", 1, 0.5),
-         ("x", 2020, "KC", 5, 1.0)]
-        + [("z", 2020, "KC", w, 1.0) for w in (1, 2, 4, 5)],
-        columns=["gsis_id", "season", "team", "week", "share"])
+def exposures(statuses, reports=(), played=()):
+    """Team KC plays weeks 1, 2, 4 and 5; ``statuses`` maps player -> status or
+    (status, reserve code) in those weeks."""
+    weeks = (1, 2, 4, 5)
     rosters = pd.DataFrame(
-        [(2020, w, "REG", "x", "RES") for w in (2, 4)]
-        + [(2020, 2, "REG", "y", "ACT")],
-        columns=["season", "week", "game_type", "gsis_id", "status"])
+        [(2020, w, "REG", "KC", player, *(s if isinstance(s, tuple) else (s, None)), 0.5)
+         for player, row in statuses.items() for w, s in zip(weeks, row)],
+        columns=["season", "week", "game_type", "team", "gsis_id", "status",
+                 "status_description_abbr", "rating"])
+    snaps = pd.DataFrame([("z", 2020, "KC", w) for w in weeks]
+                         + [(player, 2020, "KC", w) for player, w in played],
+                         columns=["gsis_id", "season", "team", "week"])
     injuries = pd.DataFrame(
+        [(2020, w, "REG", player, report) for player, w, report in reports],
         columns=["season", "week", "game_type", "gsis_id", "report_status"])
+    return fm.injury_exposures(rosters, snaps, injuries)
 
-    out = fm.injury_exposures(rosters, snaps, injuries)
-    first = out[out["workload"].isna()].set_index("gsis_id")
-    assert bool(first.loc["x", "onset"])
-    assert (first.loc["x", "missed"], first.loc["x", "weeks_out"]) == (2, 3)
-    assert not first.loc["x", "season_ending"]
-    assert not first.loc["y", "onset"]
+
+def test_injury_spells_count_reserve_players_and_calendar_weeks():
+    """x misses weeks 2 and 4 on reserve, over a bye; y is a healthy scratch."""
+    out = exposures({"x": ["ACT", "RES", "RES", "ACT"],
+                     "y": ["ACT", "INA", "INA", "ACT"]})
+    x, y = out[out["gsis_id"] == "x"], out[out["gsis_id"] == "y"]
+    assert x["onset"].tolist() == [True]  # healthy only in week 1
+    assert (x["missed"].item(), x["weeks_out"].item()) == (2, 3)
+    assert not x["season_ending"].item()
+    assert y["onset"].tolist() == [False] * 3  # exposed though he never played
+
+
+def test_questionable_players_who_sit_are_injured_and_covid_absences_are_not():
+    questionable = [("sat", 2, "Questionable"), ("used", 2, "Questionable")]
+    out = exposures({"sat": ["ACT", "INA", "ACT", "ACT"],
+                     "used": ["ACT"] * 4,
+                     "covid": ["ACT", ("RES", "R59"), "ACT", "ACT"],
+                     "cut": ["ACT", "CUT", "CUT", "CUT"]},
+                    questionable, played=[("used", 2)])
+    onsets = out.groupby("gsis_id")["onset"].sum()
+    assert (onsets["sat"], onsets["used"], onsets["covid"]) == (1, 0, 0)
+    assert "cut" not in onsets.index  # unknown, so neither healthy nor hurt
+
+
+def test_quarterback_rates_split_starters_from_backups():
+    data = pd.DataFrame({
+        "gsis_id": ["qb1"] * 100 + ["qb2"] * 100 + ["wr"] * 100, "season": 2020,
+        "week": list(range(100)) * 3, "rating": 0.9,
+        "onset": [n < 10 for n in range(100)] + [n < 2 for n in range(100)]
+        + [n < 5 for n in range(100)],
+        "missed": 1, "weeks_out": 1, "season_ending": False, "remaining": 10})
+    info = pd.DataFrame({"gsis_id": ["qb1", "qb2", "wr"], "season": 2020,
+                         "bucket": ["QB", "QB", "WR"], "age": 27})
+    fitted = fm.fit_injuries(data, info, {(2020, w, "qb1") for w in range(100)})
+    age = np.interp(27, fitted["age_points"], fitted["age_multiplier"])
+    assert fitted["base_rate"]["QB"] * age == pytest.approx(0.10)
+    assert fitted["qb_backup_multiplier"] == pytest.approx(0.2)
 
 
 def test_game_day_tiers_plus_practice_tiers_match_history():

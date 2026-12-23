@@ -29,7 +29,7 @@ import pandas as pd
 
 from src.data.clean_and_engineer import completed_games
 from src.data.constants import GAME_ID, SEASON, TEAM, TEAM_MAP, WEEK
-from src.sim.models import POSITION_GROUPS, lineup_missing
+from src.sim.models import IMPACT_PRIOR_GAMES, POSITION_GROUPS, lineup_missing
 from src.sim.seeder import (RAW, UNDRAFTED_IMPACT, UNKNOWN_VETERAN_IMPACT,
                             _rookie_impacts, _snap_table, snap_impact)
 
@@ -44,7 +44,6 @@ ON_ROSTER = ("ACT", "INA", "RES", "PUP", "NWT", "SUS", "EXE", "RSN", "RSR",
 # reserve, traded or cut. That season uses the injury report and past snaps.
 BACKFILLED_SEASON = 2015
 ABSENT_GAMES = 3
-IMPACT_PRIOR_GAMES = 4  # weight of last season's snap share
 START_DECAY = 0.85  # per game, when deciding who the usual starter is
 QB_PRIOR_DROPBACKS = 200
 QB_PRIOR_VALUE = -0.05  # EPA per dropback assumed for an unknown quarterback
@@ -112,6 +111,14 @@ def quarterback_features(games, history, unavailable) -> pd.DataFrame:
     return pd.DataFrame(rows, columns=[GAME_ID, TEAM, "qb_out", "qb_delta"])
 
 
+def preseason_impacts(season, rows) -> pd.Series:
+    """The rating the simulator starts each player from."""
+    prior = rows["pfr_id"].map(snap_impact(_snap_table(season), season)["impact"])
+    rookies = rows["gsis_id"].map(_rookie_impacts(season)).fillna(UNDRAFTED_IMPACT)
+    fallback = rookies.where(rows["years_exp"].fillna(0) == 0, UNKNOWN_VETERAN_IMPACT)
+    return prior.fillna(fallback)
+
+
 def player_impacts(season, rosters, snaps) -> pd.DataFrame:
     """The season's roster rows with each player's impact going into the week.
 
@@ -120,10 +127,7 @@ def player_impacts(season, rosters, snaps) -> pd.DataFrame:
     or a projection from his draft slot.
     """
     rows = rosters[rosters[SEASON] == season].copy()
-    prior = rows["pfr_id"].map(snap_impact(_snap_table(season), season)["impact"])
-    rookies = rows["gsis_id"].map(_rookie_impacts(season)).fillna(UNDRAFTED_IMPACT)
-    fallback = rookies.where(rows["years_exp"].fillna(0) == 0, UNKNOWN_VETERAN_IMPACT)
-    prior = prior.fillna(fallback)
+    prior = preseason_impacts(season, rows)
 
     played = snaps[snaps[SEASON] == season]
     share = played.pivot_table(index="pfr_player_id", columns=WEEK, values="share",

@@ -27,7 +27,9 @@ ROOKIE_PROJECTION = ROOT / "data" / "processed" / "rookie_impact_projection.parq
 ARCHETYPES = ROOT / "data" / "org_archetypes.csv"
 
 NEUTRAL_TIER = 2
-RESERVE_WEEKS = 8  # assumed absence for a player on reserve at Week 1
+# Mean absence of impactful players on reserve at Week 1, 2016-2023 (half of them
+# never came back that season).
+RESERVE_WEEKS = 12
 FREE_AGENT_POOL = 300
 UNDRAFTED_IMPACT, UNKNOWN_VETERAN_IMPACT = 0.05, 0.10
 ROUND_DEFAULTS = (0.50, 0.35, 0.25, 0.18, 0.13, 0.09, 0.06)
