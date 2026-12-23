@@ -1,0 +1,128 @@
+team,season_start,season_end,gm_name,owner_name,owner_meddling_tier,gm_aggressiveness_tier
+ARI,2015,2018,Steve Keim,Bill Bidwill,2,2
+ARI,2019,2019,Steve Keim,Bill Bidwill,2,3
+ARI,2020,2022,Steve Keim,Michael Bidwill,2,3
+ARI,2023,2025,Monti Ossenfort,Michael Bidwill,2,2
+ATL,2015,2020,Thomas Dimitroff,Arthur Blank,2,3
+ATL,2021,2023,Terry Fontenot,Arthur Blank,2,2
+ATL,2024,2025,Terry Fontenot,Arthur Blank,2,3
+BAL,2015,2018,Ozzie Newsome,Steve Bisciotti,1,1
+BAL,2019,2025,Eric DeCosta,Steve Bisciotti,1,2
+BUF,2015,2016,Doug Whaley,Terry Pegula,2,3
+BUF,2017,2025,Brandon Beane,Terry Pegula,1,3
+CAR,2015,2016,Dave Gettleman,Jerry Richardson,2,1
+CAR,2017,2017,Marty Hurney,Jerry Richardson,2,2
+CAR,2018,2019,Marty Hurney,David Tepper,1,2
+CAR,2020,2020,Marty Hurney,David Tepper,2,2
+CAR,2021,2021,Scott Fitterer,David Tepper,2,2
+CAR,2022,2023,Scott Fitterer,David Tepper,2,3
+CAR,2024,2025,Dan Morgan,David Tepper,3,3
+CHI,2015,2016,Ryan Pace,Virginia McCaskey,1,2
+CHI,2017,2021,Ryan Pace,Virginia McCaskey,1,3
+CHI,2022,2022,Ryan Poles,Virginia McCaskey,1,2
+CHI,2023,2024,Ryan Poles,Virginia McCaskey,1,3
+CHI,2025,2025,Ryan Poles,George McCaskey,1,3
+CIN,2015,2019,Duke Tobin,Mike Brown,3,1
+CIN,2020,2025,Duke Tobin,Mike Brown,3,2
+CLE,2015,2015,Ray Farmer,Jimmy Haslam,3,2
+CLE,2016,2017,Sashi Brown,Jimmy Haslam,3,3
+CLE,2018,2019,John Dorsey,Jimmy Haslam,3,3
+CLE,2020,2021,Andrew Berry,Jimmy Haslam,3,2
+CLE,2022,2025,Andrew Berry,Jimmy Haslam,3,3
+DAL,2015,2023,Jerry Jones,Jerry Jones,3,2
+DAL,2024,2024,Jerry Jones,Jerry Jones,3,1
+DAL,2025,2025,Jerry Jones,Jerry Jones,3,2
+DEN,2015,2020,John Elway,Pat Bowlen Trust,1,3
+DEN,2021,2021,George Paton,Pat Bowlen Trust,1,2
+DEN,2022,2022,George Paton,Walton-Penner Family Ownership Group,1,3
+DEN,2023,2025,George Paton,Walton-Penner Family Ownership Group,2,3
+DET,2015,2015,Martin Mayhew,Martha Ford,1,2
+DET,2016,2019,Bob Quinn,Martha Ford,2,2
+DET,2020,2020,Bob Quinn,Sheila Ford Hamp,1,2
+DET,2021,2023,Brad Holmes,Sheila Ford Hamp,1,2
+DET,2024,2025,Brad Holmes,Sheila Ford Hamp,1,3
+GB,2015,2017,Ted Thompson,Green Bay Packers Inc. (President Mark Murphy),1,1
+GB,2018,2024,Brian Gutekunst,Green Bay Packers Inc. (President Mark Murphy),1,2
+GB,2025,2025,Brian Gutekunst,Green Bay Packers Inc. (President Ed Policy),1,3
+HOU,2015,2017,Rick Smith,Bob McNair,2,2
+HOU,2018,2018,Brian Gaine,Bob McNair,2,2
+HOU,2019,2020,Bill O'Brien,Janice McNair,2,3
+HOU,2021,2022,Nick Caserio,Janice McNair,2,2
+HOU,2023,2023,Nick Caserio,Janice McNair,2,3
+HOU,2024,2025,Nick Caserio,Cal McNair,2,3
+IND,2015,2016,Ryan Grigson,Jim Irsay,2,3
+IND,2017,2017,Chris Ballard,Jim Irsay,2,2
+IND,2018,2021,Chris Ballard,Jim Irsay,2,1
+IND,2022,2024,Chris Ballard,Jim Irsay,3,1
+IND,2025,2025,Chris Ballard,Carlie Irsay-Gordon,2,2
+JAX,2015,2020,David Caldwell,Shad Khan,1,3
+JAX,2021,2021,Trent Baalke,Shad Khan,2,2
+JAX,2022,2024,Trent Baalke,Shad Khan,2,3
+JAX,2025,2025,James Gladstone,Shad Khan,2,3
+KC,2015,2016,John Dorsey,Clark Hunt,1,2
+KC,2017,2017,Brett Veach,Clark Hunt,1,2
+KC,2018,2025,Brett Veach,Clark Hunt,1,3
+LA,2015,2015,Les Snead,Stan Kroenke,1,2
+LA,2016,2025,Les Snead,Stan Kroenke,1,3
+LAC,2015,2023,Tom Telesco,Dean Spanos,1,2
+LAC,2024,2025,Joe Hortiz,Dean Spanos,1,2
+LV,2015,2017,Reggie McKenzie,Mark Davis,2,2
+LV,2018,2018,Reggie McKenzie,Mark Davis,2,3
+LV,2019,2021,Mike Mayock,Mark Davis,2,3
+LV,2022,2023,Dave Ziegler,Mark Davis,2,3
+LV,2024,2024,Tom Telesco,Mark Davis,2,2
+LV,2025,2025,John Spytek,Mark Davis,3,2
+MIA,2015,2015,Dennis Hickey,Stephen Ross,2,3
+MIA,2016,2018,Chris Grier,Stephen Ross,2,2
+MIA,2019,2021,Chris Grier,Stephen Ross,2,3
+MIA,2022,2025,Chris Grier,Stephen Ross,3,3
+MIN,2015,2021,Rick Spielman,Zygi Wilf,1,3
+MIN,2022,2023,Kwesi Adofo-Mensah,Zygi Wilf,1,2
+MIN,2024,2025,Kwesi Adofo-Mensah,Zygi Wilf,1,3
+NE,2015,2023,Bill Belichick,Robert Kraft,1,3
+NE,2024,2024,Eliot Wolf,Robert Kraft,2,2
+NE,2025,2025,Eliot Wolf,Robert Kraft,2,3
+NO,2015,2017,Mickey Loomis,Tom Benson,1,3
+NO,2018,2025,Mickey Loomis,Gayle Benson,1,3
+NYG,2015,2015,Jerry Reese,John Mara and Steve Tisch,2,2
+NYG,2016,2017,Jerry Reese,John Mara and Steve Tisch,2,3
+NYG,2018,2020,Dave Gettleman,John Mara and Steve Tisch,2,2
+NYG,2021,2021,Dave Gettleman,John Mara and Steve Tisch,2,3
+NYG,2022,2024,Joe Schoen,John Mara and Steve Tisch,2,2
+NYG,2025,2025,Joe Schoen,John Mara and Steve Tisch,2,3
+NYJ,2015,2016,Mike Maccagnan,Woody Johnson,2,3
+NYJ,2017,2017,Mike Maccagnan,Christopher Johnson,2,2
+NYJ,2018,2018,Mike Maccagnan,Christopher Johnson,2,3
+NYJ,2019,2020,Joe Douglas,Christopher Johnson,2,2
+NYJ,2021,2022,Joe Douglas,Woody Johnson,2,2
+NYJ,2023,2024,Joe Douglas,Woody Johnson,2,3
+NYJ,2025,2025,Darren Mougey,Woody Johnson,3,2
+PHI,2015,2015,Chip Kelly,Jeffrey Lurie,2,3
+PHI,2016,2020,Howie Roseman,Jeffrey Lurie,2,3
+PHI,2021,2025,Howie Roseman,Jeffrey Lurie,3,3
+PIT,2015,2016,Kevin Colbert,Dan Rooney,1,1
+PIT,2017,2018,Kevin Colbert,Art Rooney II,1,1
+PIT,2019,2021,Kevin Colbert,Art Rooney II,1,2
+PIT,2022,2024,Omar Khan,Art Rooney II,1,2
+PIT,2025,2025,Omar Khan,Art Rooney II,1,3
+SEA,2015,2018,John Schneider,Paul Allen,1,3
+SEA,2019,2025,John Schneider,Jody Allen,1,3
+SF,2015,2016,Trent Baalke,Denise DeBartolo York,2,2
+SF,2017,2018,John Lynch,Denise DeBartolo York,1,2
+SF,2019,2023,John Lynch,Denise DeBartolo York,1,3
+SF,2024,2025,John Lynch,Jed York,1,3
+TB,2015,2019,Jason Licht,Glazer Family,1,2
+TB,2020,2021,Jason Licht,Glazer Family,1,3
+TB,2022,2025,Jason Licht,Glazer Family,1,2
+TEN,2015,2015,Ruston Webster,Amy Adams Strunk,2,2
+TEN,2016,2022,Jon Robinson,Amy Adams Strunk,2,2
+TEN,2023,2023,Ran Carthon,Amy Adams Strunk,2,2
+TEN,2024,2024,Ran Carthon,Amy Adams Strunk,2,3
+TEN,2025,2025,Mike Borgonzi,Amy Adams Strunk,2,2
+WAS,2015,2016,Scot McCloughan,Dan Snyder,3,2
+WAS,2017,2019,Bruce Allen,Dan Snyder,3,2
+WAS,2020,2020,Kyle Smith,Dan Snyder,3,2
+WAS,2021,2022,Martin Mayhew,Dan Snyder,3,2
+WAS,2023,2023,Martin Mayhew,Josh Harris,1,2
+WAS,2024,2024,Adam Peters,Josh Harris,1,2
+WAS,2025,2025,Adam Peters,Josh Harris,1,3

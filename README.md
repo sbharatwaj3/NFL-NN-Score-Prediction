@@ -62,13 +62,46 @@ one row per completed game:
 .venv\Scripts\python src/data/clean_and_engineer.py
 ```
 
-**3. Print the player-ID audit** for the simulator (optional):
+**3. Build the coach head-to-head features,**
+`data/processed/coach_h2h_features.parquet`:
+
+```powershell
+.venv\Scripts\python src/data/coach_h2h.py
+```
+
+**4. Build coach, GM and owner tenure and win rates** into
+`data/processed/staff_history.parquet`:
+
+```powershell
+.venv\Scripts\python src/data/staff_history.py
+```
+
+**5. Project rookie impact** from draft round and pick:
+
+```powershell
+.venv\Scripts\python src/data/rookie_impact.py
+```
+
+**6. Join everything** into `data/processed/team_week_features.parquet`:
+
+```powershell
+.venv\Scripts\python src/data/build_features.py
+```
+
+**7. Standardize,** fitting on 2015-2022 only, into
+`team_week_features_scaled.parquet`:
+
+```powershell
+.venv\Scripts\python src/data/scale_features.py
+```
+
+**8. Print the player-ID audit** for the simulator (optional):
 
 ```powershell
 .venv\Scripts\python src/data/audit_sim_keys.py
 ```
 
-**4. Verify everything.** All tests should pass:
+**9. Verify everything.** All tests should pass:
 
 ```powershell
 .venv\Scripts\python -m pytest -v
@@ -82,8 +115,18 @@ one row per completed game:
 - `game_id` keeps nflverse's original codes (for example `2015_01_CIN_OAK`);
   the team columns use current codes.
 
+- `team_week_features.parquet` adds the coaches, the `h2h_*` features (from the
+  home coach's side) and `home_`/`away_` owner and GM tiers. It is not scaled;
+  `team_week_features_scaled.parquet` is, with means and scales saved in
+  `feature_scaler.json`.
+- `*_win_pct` is a career rate since 1999, shrunk toward 0.5.
+- Start years for people hired before 2015 are in
+  `data/org_history_pre2015.csv`; some are marked `unverified`.
+- The tiers are hand-assigned; `data/org_archetypes_sources.md` gives the
+  reasoning and marks what is unverified.
+
 ## Troubleshooting
 
-- **Tests fail with `FileNotFoundError`:** run steps 1 and 2 first.
+- **Tests fail with `FileNotFoundError`:** run steps 1 to 7 first.
 - **`ModuleNotFoundError`:** use the `.venv` Python shown above, not your system
   Python.
