@@ -95,13 +95,30 @@ one row per completed game:
 .venv\Scripts\python src/data/scale_features.py
 ```
 
-**8. Print the player-ID audit** for the simulator (optional):
+**8. Fit the simulator's event models** into `data/processed/event_params.json`:
+
+```powershell
+.venv\Scripts\python src/sim/fit_event_models.py
+```
+
+To simulate with the fitted models, pass the engine to the simulator:
+
+```python
+from src.sim.event_engine import EmpiricalEventEngine
+
+sim = SeasonSimulator(league, rng, events=EmpiricalEventEngine.from_file())
+```
+
+[The assumption audit](docs/phase2_assumption_audit.md) records what the data
+does and does not support.
+
+**9. Print the player-ID audit** for the simulator (optional):
 
 ```powershell
 .venv\Scripts\python src/data/audit_sim_keys.py
 ```
 
-**9. Verify everything.** All tests should pass:
+**10. Verify everything.** All tests should pass:
 
 ```powershell
 .venv\Scripts\python -m pytest -v
@@ -127,6 +144,6 @@ one row per completed game:
 
 ## Troubleshooting
 
-- **Tests fail with `FileNotFoundError`:** run steps 1 to 7 first.
+- **Tests fail with `FileNotFoundError`:** run steps 1 to 8 first.
 - **`ModuleNotFoundError`:** use the `.venv` Python shown above, not your system
   Python.
