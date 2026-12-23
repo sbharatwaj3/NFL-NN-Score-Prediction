@@ -1,0 +1,9 @@
+torch
+pandas
+polars
+pyarrow
+numpy
+scipy
+scikit-learn
+nflreadpy
+pytest
