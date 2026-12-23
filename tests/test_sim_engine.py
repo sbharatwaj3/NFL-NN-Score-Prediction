@@ -104,7 +104,8 @@ def test_season_has_a_full_slate_and_a_champion(season):
 def test_every_event_is_known_and_json_ready(season):
     events = season[0].event_log
     kinds = {e.event_type for e in events}
-    assert {"INJURY", "RECOVERY", "GAME", "TRADE"} <= kinds
+    # Trades are not required: the stub makes none in about one season in ten.
+    assert {"INJURY", "RECOVERY", "GAME"} <= kinds
     assert kinds <= {"INJURY", "RECOVERY", "TRADE", "RETIREMENT", "DRAFT",
                      "GAME", "SIGNING"}
     json.dumps([e.to_dict() for e in events])

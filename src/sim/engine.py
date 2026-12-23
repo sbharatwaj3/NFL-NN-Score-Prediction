@@ -128,9 +128,7 @@ class SeasonSimulator:
             today = [g for g in this_week if g.day == day]
             playing = {t for g in today for t in (g.home_team, g.away_team)}
 
-            if day == "Mon":
-                self._recover()
-            elif day == "Tue":
+            if day == "Tue":
                 self._log(self.events.roll_retirements(league, False, rng))
                 self._fill_rosters()
                 if calendar_week <= TRADE_DEADLINE_WEEK and not playoffs:
@@ -146,6 +144,10 @@ class SeasonSimulator:
                 self._fill_rosters()
 
             self._play(today)
+            # After the Monday night game, so a player ruled out for that game
+            # cannot heal just before it.
+            if day == "Mon":
+                self._recover()
 
     # -- daily steps ----------------------------------------------------------
 

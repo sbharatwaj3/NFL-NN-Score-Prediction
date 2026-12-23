@@ -1,0 +1,245 @@
+"""Data-fitted injuries, trades, retirements and rookie drafts for the simulator.
+
+    from src.sim.event_engine import EmpiricalEventEngine
+    sim = SeasonSimulator(league, rng, events=EmpiricalEventEngine.from_file())
+
+Follows the rules in events_interface.py. Run src/sim/fit_event_models.py once
+to create the parameter file.
+"""
+
+import json
+from pathlib import Path
+
+import numpy as np
+
+from src.data.rookie_impact import capital_bucket
+from src.sim.events_interface import EventEngine
+from src.sim.positions import POSITIONS, position_bucket
+
+PARAMS_PATH = (
+    Path(__file__).resolve().parents[2] / "data" / "processed" / "event_params.json"
+)
+
+# Longer than any season, playoffs included; the offseason clears it.
+SEASON_ENDING_WEEKS = 30
+TRADE_WEEKS = 8
+SEASON_TUESDAYS = 23  # regular season plus playoffs, for in-season retirements
+
+
+def rate_bucket(position: str) -> str:
+    """Parameter bucket for a player.
+
+    Simulator rosters label most defensive backs ``DB``, which does not say
+    cornerback or safety, so those have pooled parameters of their own.
+    """
+    return "DB" if position == "DB" else position_bucket(position)
+
+
+def _losing(team) -> bool:
+    return bool(team.wins + team.losses + team.ties) and team.win_pct < 0.4
+
+
+def _choose(rng, weights) -> int:
+    weights = np.asarray(weights, dtype=float)
+    return int(rng.choice(len(weights), p=weights / weights.sum()))
+
+
+class EmpiricalEventEngine(EventEngine):
+    def __init__(self, params: dict):
+        self.params = params
+
+    @classmethod
+    def from_file(cls, path=PARAMS_PATH):
+        path = Path(path)
+        if not path.exists():
+            raise FileNotFoundError(
+                f"{path} is missing; run `python src/sim/fit_event_models.py`")
+        return cls(json.loads(path.read_text(encoding="utf-8")))
+
+    # ------------------------------------------------------------- injuries
+    def injury_probability(self, player, in_game: bool) -> float:
+        """Chance this roll hurts the player, Questionable knocks included."""
+        model = self.params["injuries"]
+        fraction = model["practice_fraction"]
+        # The fitted rate is for a whole week: one game plus the practices.
+        game = (model["base_rate"][rate_bucket(player.position)]
+                * np.interp(player.impact_rating, model["workload_points"],
+                            model["workload_multiplier"])
+                * np.interp(player.age, model["age_points"],
+                            model["age_multiplier"])
+                / (1 + model["practice_days_per_week"] * fraction))
+        if in_game:
+            return float(game)
+        # Most Questionable players still play, so roll more knocks than the
+        # fitted rate of injuries that cost a game.
+        share = model["questionable_share"]
+        return float(game * fraction
+                     / ((1 - share) + share * model["questionable_miss"]))
+
+    def roll_injuries(self, league, day, playing_teams, rng):
+        model = self.params["injuries"]
+        in_game = league.activity == "game"
+        events = []
+        for code in playing_teams:
+            for player in league.teams[code].roster:
+                # Out, IR and already-Questionable players are not rolled again.
+                if player.injury_status != "Healthy":
+                    continue
+                if rng.random() >= self.injury_probability(player, in_game):
+                    continue
+                if not in_game and rng.random() < model["questionable_share"]:
+                    weeks = 0
+                else:
+                    weeks = self._weeks_out(player, in_game, rng)
+                events.append(league.injure(code, player, weeks))
+        return events
+
+    def _weeks_out(self, player, in_game, rng) -> int:
+        model = self.params["injuries"]
+        tiers = (model["tier_probs_game"][rate_bucket(player.position)]
+                 if in_game else model["tier_probs_practice"])
+        tier = _choose(rng, tiers) + 1
+        if tier == 3:
+            return SEASON_ENDING_WEEKS
+        durations = model["durations"][str(tier)]
+        return int(list(durations)[_choose(rng, list(durations.values()))])
+
+    # --------------------------------------------------------------- trades
+    def roll_trades(self, league, week, rng):
+        """Swaps within a position group on the Tuesdays of weeks 1-8."""
+        if not 1 <= week <= TRADE_WEEKS:
+            return []
+        model = self.params["trades"]
+        count = rng.poisson(model["per_season"] * model["week_share"][week - 1])
+        events, moved = [], set()
+        for _ in range(count):
+            event = self._trade(league, rng, moved)
+            if event:
+                events.append(event)
+        return events
+
+    def _trade(self, league, rng, moved):
+        model = self.params["trades"]
+        aggressiveness = model["aggressiveness_multiplier"]
+        codes = sorted(league.teams)
+
+        def movable(player):
+            return (player.injury_status == "Healthy"
+                    and player.player_id not in moved)
+
+        candidates, weights = [], []
+        for code in codes:
+            team = league.teams[code]
+            team_weight = aggressiveness[str(team.gm_tier)]
+            if _losing(team):
+                team_weight *= model["seller_multiplier"]
+            for player in team.roster:
+                if not movable(player):
+                    continue
+                load = int(np.searchsorted(
+                    model["load_edges"][1:-1], player.impact_rating))
+                weight = (team_weight
+                          * model["position_multiplier"][rate_bucket(player.position)]
+                          * model["load_multiplier"][load])
+                if player.contract_years_left == 1:
+                    weight *= model["expiring_multiplier"]
+                candidates.append((code, player))
+                weights.append(weight)
+        if not candidates:
+            return None
+        seller, player = candidates[_choose(rng, weights)]
+
+        buyers, weights = [], []
+        for code in codes:
+            if code == seller:
+                continue
+            team = league.teams[code]
+            group = [p for p in team.roster if p.group == player.group]
+            healthy = [p for p in group if movable(p)]
+            # The buyer sends a depth player back and keeps its starter.
+            if len(group) < 2 or not healthy:
+                continue
+            best = max(p.impact_rating for p in group)
+            weight = (aggressiveness[str(team.gm_tier)]
+                      * (1 + max(0.0, player.impact_rating - best)))
+            if _losing(team):
+                weight *= model["losing_buyer_multiplier"]
+            buyers.append(
+                (code, min(healthy, key=lambda p: (p.impact_rating, p.player_id))))
+            weights.append(weight)
+        if not buyers:
+            return None
+        buyer, depth = buyers[_choose(rng, weights)]
+        moved.update((player.player_id, depth.player_id))
+        return league.trade(seller, player, buyer, depth)
+
+    # ---------------------------------------------------------- retirements
+    def retirement_probability(self, position: str, age: int) -> float:
+        intercept, slope = self.params["retirements"]["curves"][rate_bucket(position)]
+        return float(1 / (1 + np.exp(-(intercept + slope * age))))
+
+    def roll_retirements(self, league, is_offseason, rng):
+        """Full curve in the offseason; a rare trickle on in-season Tuesdays."""
+        pools = [(code, league.teams[code].roster) for code in sorted(league.teams)]
+        # The curve is in the age during the season just played, and the engine
+        # has already added a year by the offseason call.
+        years_back = 0
+        if is_offseason:
+            pools.append((None, league.free_agents))
+            years_back = 1
+        players = [(code, p) for code, pool in pools for p in pool]
+        chances = [self.retirement_probability(p.position, p.age - years_back)
+                   for _, p in players]
+        scale = 1.0
+        if not is_offseason:
+            expected = sum(chances)
+            if expected == 0:
+                return []
+            scale = (self.params["retirements"]["midseason_per_season"]
+                     / (SEASON_TUESDAYS * expected))
+        draws = rng.random(len(players))
+        return [league.retire(code, player)
+                for (code, player), chance, draw in zip(players, chances, draws)
+                if draw < chance * scale]
+
+    # --------------------------------------------------------------- rookies
+    def run_rookie_draft(self, league, rng):
+        """Seven rounds, worst record first; the engine cuts rosters afterwards."""
+        model = self.params["draft"]
+        ages = model["age_distribution"]
+        specialists = model["specialist_mix"]
+        order = sorted(league.teams, key=lambda code: (
+            league.teams[code].win_pct,
+            league.teams[code].points_for - league.teams[code].points_against,
+            code))
+        events, overall = [], 0
+        for round_ in range(1, 8):
+            history = model["picks_per_round"][str(round_)]
+            size = int(history[int(rng.integers(len(history)))])
+            picks = list(order)
+            # Compensatory picks go on the end; forfeited picks drop out.
+            extra = size - len(order)
+            picks += [order[int(rng.integers(len(order)))] for _ in range(extra)]
+            for _ in range(-extra):
+                picks.pop(int(rng.integers(len(picks))))
+            positions = model["position_by_round"][str(round_)]
+            for number, code in enumerate(picks, start=1):
+                overall += 1
+                position = POSITIONS[_choose(rng, [positions[b] for b in POSITIONS])]
+                if position == "ST":  # the engine needs K, P or LS
+                    position = list(specialists)[
+                        _choose(rng, list(specialists.values()))]
+                age = int(list(ages)[_choose(rng, list(ages.values()))])
+                quantiles = model["share_quantiles"][capital_bucket(round_, number)]
+                # Resampling real rookie seasons gives busts and late steals.
+                impact = float(np.interp(
+                    rng.random(), np.linspace(0, 1, len(quantiles)), quantiles))
+                player = league.new_player(
+                    position, impact, age, model["contract_years"])
+                league.teams[code].roster.append(player)
+                events.append(league.event(
+                    "DRAFT", code,
+                    f"{code} draft {player.name} (round {round_}, pick {overall})",
+                    player_id=player.player_id, round=round_, pick=overall,
+                    position=position))
+        return events
