@@ -1,318 +1,196 @@
-# NFL-NN-Score-Prediction (V2)
+# NFL Score Prediction and Season Simulator (V2)
 
-A PyTorch GRU NFL score predictor combined with a day-by-day Monte Carlo season
-simulator. See the [build plan](PROJECT_PLAN.md) for the
-full design and [CLAUDE.md](CLAUDE.md) for project rules (anti-leakage, join
-keys, Git workflow).
+A neural network that predicts NFL scores, and a simulator that uses it to play whole
+seasons one day at a time, with injuries, trades, drafts and aging. On 570 games it
+had never seen (2024-2025), it picked 69.9% of winners; the closing betting line
+picked 68.2%.
 
-## Setup
+![Sim Bowl: the Eagles score in a simulated 2027 game](reports/ui/sim_bowl_live_game.svg)
 
-You need Git and Python 3.10 or newer. The commands below are for Windows
-PowerShell; run them from the repository root.
+*Sim Bowl, the terminal show, replaying a simulated 2027 game.*
 
-> **macOS / Linux:** use `python3` to create the virtual environment, then use
-> `.venv/bin/python` wherever you see `.venv\Scripts\python`.
+## Results
 
-Clone the repository:
+### 570 unseen games, 2024-2025
+
+| | Winners picked | Combined error (points) |
+|---|---|---|
+| **V2 (this model)** | **69.9%** | **20.10** |
+| Vegas closing line | 68.2% | 19.78 |
+| Always guess the average score | 54.1% | 21.64 |
+
+Combined error is the average miss on the margin plus the average miss on total
+points. Lower is better.
+
+The lead over Vegas on winners is under two points, and with 570 games that could be luck
+(95% interval: -1.4 to +4.9). Vegas is better on combined error, by 0.32 points.
+The model never sees the betting line.
+
+### Against V1
+
+V1 was this project's first version, a prompted language model. It reported a
+different figure: (margin miss + total miss) / 2 for each game, averaged. That is half
+the size of the combined error above, so the two tables cannot be compared.
+
+| V1's formula | Week 11, 2025 (14 games) | Weeks 11-13, 2025 (43 games) |
+|---|---|---|
+| **V2 (this model)** | **9.38** | **9.01** |
+| V1 | 14.50 | 13.60 |
+| Average of three ESPN analysts | 11.14 | 10.67 |
+| Vegas closing line | 9.14 | 8.80 |
+
+These are small samples. On Week 11 winners, V2, V1 and each ESPN analyst all got 9 of
+14 right.
+
+## How it works
+
+1. **Score model.** Five GRU networks with different random seeds read each team's last
+   eight games. Their average is blended half and half with a ridge regression on the
+   matchup: rest, weather, roster strength and who is missing. It predicts both scores
+   and a team box score.
+2. **Player ratings.** Every player is rated for each game from play-by-play data. Before
+   a season he gets a chance of landing in each of five buckets, from "very negative" to
+   "very positive", based on his role, form, age, contract, team changes and missed games.
+3. **Season simulator.** It runs Monday to Sunday: injuries at practice and in games,
+   trades before the deadline, playoffs, then retirements, firings, free agency and the
+   draft. The rates come from real seasons through 2023. The score model sees the
+   roster as it stands on game day.
+4. **Player box scores.** The final score comes first. It is split into touchdowns, kicks
+   and safeties that add up exactly, then shared among the healthy players by their real
+   share of targets and carries and how well they are playing. This never changes a
+   result, and it is off for bulk runs.
+
+| Box score | Season leaders and MVP race |
+|---|---|
+| ![Simulated box score, Eagles at Cowboys](reports/ui/sim_bowl_box_score.svg) | ![Simulated 2027 stat leaders and MVP race](reports/ui/sim_bowl_leaders.svg) |
+
+![Standings, injuries and trades in week 8 of a simulated 2027](reports/ui/sim_bowl_standings.svg)
+
+## What moves a season
+
+Each bar is the number of wins a team gains when one thing goes well instead of badly.
+
+![Wins gained from each factor](reports/phase4b/factor_impact.png)
+
+## Forecast, 2027-2029
+
+From 1,000 simulations that start at the real end of 2025. 2026 is simulated too, but not
+reported. The ten teams with the best 2027 title odds:
+
+| Team | 2027 wins | Title | 2028 wins | Title | 2029 wins | Title |
+|---|---|---|---|---|---|---|
+| GB | 10.0 | 6.2% | 9.4 | 5.0% | 8.9 | 4.1% |
+| CHI | 9.5 | 5.7% | 8.9 | 4.2% | 8.9 | 3.5% |
+| BUF | 9.8 | 5.6% | 9.8 | 5.6% | 9.5 | 5.1% |
+| BAL | 9.2 | 5.1% | 8.7 | 3.2% | 9.0 | 4.0% |
+| DET | 9.2 | 4.3% | 9.0 | 3.8% | 8.9 | 3.6% |
+| KC | 9.6 | 4.3% | 9.5 | 5.6% | 9.2 | 5.9% |
+| SF | 9.0 | 4.2% | 8.8 | 1.7% | 8.6 | 4.3% |
+| LAC | 8.4 | 3.8% | 8.6 | 3.5% | 8.7 | 3.4% |
+| LA | 9.0 | 3.7% | 8.7 | 4.6% | 8.7 | 2.4% |
+| TB | 8.6 | 3.6% | 8.7 | 3.2% | 9.0 | 4.6% |
+
+![Projected 2027 wins for all 32 teams](reports/phase4b/win_distributions_2027.png)
+
+[Title odds by year](reports/phase4b/super_bowl_odds_2027_2029.png),
+[biggest risers and fallers](reports/phase4b/franchise_trajectories_3yr.png) and
+[every team's numbers](reports/phase4b/forecast_3yr_summary.csv).
+
+## Does it hold up over ten years?
+
+From 100 ten-year simulations, next to the range of real seasons:
+
+| | 2027 | 2036 | Ten-year average | Real seasons, 2015-2025 |
+|---|---|---|---|---|
+| Points per team per game | 22.9 | 22.9 | 22.9 | 21.7 to 24.8 |
+| Margin of victory | 11.4 | 11.1 | 11.3 | 9.7 to 12.2 |
+| Spread of win totals (SD) | 3.3 | 3.2 | 3.3 | 2.7 to 3.6 |
+| Average roster age | 26.1 | 26.4 | 26.3 | 25.7 to 26.3 |
+| Home win rate | 52.6% | 52.7% | 52.7% | 49.8% to 60.2% |
+
+![League health over ten simulated years](reports/phase4b/drift_10yr_health.png)
+
+## Keeping the test honest
+
+- Every input for a game comes from earlier games or was announced before kickoff.
+- Training used 2015-2022. Every choice about the model was made on 2023.
+- 2024-2025 was scored only after a model was locked. Three versions have been: Phase 3
+  (63.6% of winners), Phase 3.5 (67.8%) and this one.
+- Injury, trade, retirement and firing rates were fitted through 2023.
+- Phase 5 changed the simulator but not the model. The simulator's own backtest on
+  2024-2025 is older than those changes and was not run again.
+
+## Known limits
+
+- **Late news.** The test uses the starting quarterback and injury status announced before
+  kickoff. A prediction made days earlier would not have them and would do worse. A
+  starter who plays hurt looks healthy to the model.
+- **2027 is firmer than 2029.** The further out, the closer teams get to average. Losing
+  teams do change coaches and general managers, but owners stay, so by 2029 today's owner
+  and GM ratings explain 81% of what still separates teams' projected wins (59% in
+  2027). Those ratings were assigned by hand.
+- **Offensive linemen** are rated by how their whole line did, not one by one.
+- **Win totals.** Simulated win totals have a standard deviation of 3.3. Real ones had 3.6
+  and 3.4 in 2024 and 2025, but averaged only 3.0 from 2015 to 2023. The spread comes from
+  giving each team a hidden good or bad year, and the 2023 games show little sign of one.
+- **Rosters** run about 0.3 years older than real ones.
+- **Box scores** give every touchdown to the offense. Real defenses and returners score
+  about 5% of them. Drafted players and new coaches have made-up names.
+
+## Quickstart
+
+You need Git and Python 3.10 or newer. Commands are for Windows PowerShell; on macOS or
+Linux use `.venv/bin/python`. The data and the model are not in Git, so build them once.
+After the downloads this takes a few minutes.
 
 ```powershell
 git clone https://github.com/sbharatwaj3/NFL-NN-Score-Prediction.git
-```
-
-```powershell
 cd NFL-NN-Score-Prediction
-```
-
-The Phase 1 data pipeline is on the `phase1-data-pull` branch until it is merged
-into `main`. Skip this step after the merge:
-
-```powershell
-git switch phase1-data-pull
-```
-
-Create a virtual environment and install the dependencies (this includes
-`torch`, which is a large download):
-
-```powershell
 python -m venv .venv
-```
-
-```powershell
 .venv\Scripts\python -m pip install -r requirements.txt
 ```
 
-## Build the data
-
-Data files are not stored in Git, so build them on your own machine. Run these in
-order.
-
-**1. Download the raw data** (2015–2025, plus 2014 as a warm-up season) into
-`data/raw/`:
-
 ```powershell
 .venv\Scripts\python src/data/fetch_nfl_data.py
-```
-
-To re-run without downloading files you already have, add `--skip-existing`.
-
-**2. Build the model dataset**, `data/processed/onfield_team_week.parquet`, with
-one row per completed game:
-
-```powershell
 .venv\Scripts\python src/data/clean_and_engineer.py
-```
-
-**3. Build the coach head-to-head features,**
-`data/processed/coach_h2h_features.parquet`:
-
-```powershell
 .venv\Scripts\python src/data/coach_h2h.py
-```
-
-**4. Build coach, GM and owner tenure and win rates** into
-`data/processed/staff_history.parquet`:
-
-```powershell
 .venv\Scripts\python src/data/staff_history.py
-```
-
-**5. Project rookie impact** from draft round and pick:
-
-```powershell
 .venv\Scripts\python src/data/rookie_impact.py
-```
-
-**5a. Rate every player and fit the impact buckets.** This measures how well each
-player performed in each game, then fits the chance of a very negative, negative,
-neutral, positive or very positive season from his impact rating, past form, age,
-contract, team changes and missed games. It writes `player_game_values.parquet`,
-`player_outlook.parquet` and `player_outlook.json`:
-
-```powershell
 .venv\Scripts\python src/data/player_outlook.py
-```
-
-**5b. Work out who is available for each game, and how good they are** (roster
-status, injury report, announced quarterback, earlier snap counts and the ratings
-above) into `data/processed/roster_strength.parquet`:
-
-```powershell
 .venv\Scripts\python src/data/roster_strength.py
-```
-
-**6. Join everything** into `data/processed/team_week_features.parquet`:
-
-```powershell
 .venv\Scripts\python src/data/build_features.py
-```
-
-**7. Standardize,** fitting on 2015-2022 only, into
-`team_week_features_scaled.parquet`:
-
-```powershell
 .venv\Scripts\python src/data/scale_features.py
-```
-
-**8. Fit the simulator's event models** into `data/processed/event_params.json`:
-
-```powershell
 .venv\Scripts\python src/sim/fit_event_models.py
-```
-
-This uses data through 2023, so the 2024-2025 backtest stays unseen. To forecast
-later seasons with everything known, add `--through-season 2025 --output` and
-another file name, then load it with `EmpiricalEventEngine.from_file(path)`.
-
-To simulate with the fitted models, pass the engine to the simulator:
-
-```python
-from src.sim.event_engine import EmpiricalEventEngine
-
-sim = SeasonSimulator(league, rng, events=EmpiricalEventEngine.from_file())
-```
-
-[The assumption audit](docs/phase2_assumption_audit.md) records what the data
-does and does not support.
-
-**9. Prepare the neural network data.** The first command adds each game's actual
-box score (`nn_master_games.parquet`); the second builds the scaled sequences
-(`nn_splits.pt`, `nn_scalers.joblib` and `nn_schema.json`, which lists every
-column and size):
-
-```powershell
+.venv\Scripts\python src/data/fit_usage_shares.py
 .venv\Scripts\python src/model/extract_targets.py
-```
-
-```powershell
 .venv\Scripts\python src/model/prepare_nn_data.py
-```
-
-**10. Train the model** on 2015-2022, stopping early on 2023: five GRUs that
-differ only in their random seed, averaged and blended with a small ridge
-regression. This writes `models/gru_best.pt` and
-`data/processed/training_history.json` (CPU is enough):
-
-```powershell
 .venv\Scripts\python src/model/train.py
 ```
 
-The settings were chosen on 2023 by the experiments below, which write
-`data/processed/phase4c_experiments.json`. Re-running them is optional:
+Then watch a season (Windows only, in a window of at least 80x24), or print one:
 
 ```powershell
-.venv\Scripts\python src/model/experiments.py --roster
-```
-
-**11. Benchmark it** on the held-out 2024-2025 seasons, next to Phase 3, Vegas and
-V1's Week 11 slate, writing `data/processed/v2_eval_report.json`. Do not tune on
-the result:
-
-```powershell
-.venv\Scripts\python src/model/evaluate.py
-```
-
-**12. Print the player-ID audit** for the simulator (optional):
-
-```powershell
-.venv\Scripts\python src/data/audit_sim_keys.py
-```
-
-**13. Check injuries against real seasons** (2016-2023), writing
-`data/processed/phase4a_injuries.json`. `--offset-check` also compares league
-scoring with and without the GRU's scoring anchor:
-
-```powershell
-.venv\Scripts\python src/sim/calibrate_injuries.py --offset-check
-```
-
-**14. Backtest the simulator** on 2024 and 2025, 200 simulations each, writing
-`data/processed/phase4a_backtest.json`, then draw the charts in
-`reports/phase4a/`. Do not tune on the result; use `--seasons 2023 --output
-some_file.json` to try things out:
-
-```powershell
-.venv\Scripts\python src/sim/backtest_2024_2025.py
+.venv\Scripts\python run_sim.py --animate --season 2027
 ```
 
 ```powershell
-.venv\Scripts\python src/sim/plot_phase4a.py
+.venv\Scripts\python run_sim.py --season 2027 --stats --seed 5
 ```
 
-**15. Forecast 2027-2029** from 1,000 simulations, writing
-`data/processed/phase4b_forecast_3yr.json` and
-`reports/phase4b/forecast_3yr_summary.csv`. Then run the ten-year stress test
-(100 simulations, `data/processed/phase4b_drift_10yr.json`) and draw the charts in
-`reports/phase4b/`:
+The pictures above are from seed 5. Leave the seed out for a new league.
 
-```powershell
-.venv\Scripts\python src/sim/run_forecast_3yr.py
-```
+## Reproducing the results
 
-```powershell
-.venv\Scripts\python src/sim/run_drift_10yr.py
-```
+| Command | What it gives |
+|---|---|
+| `src/model/evaluate.py` | Both results tables |
+| `src/sim/run_forecast_3yr.py --n-sims 1000` | The forecast (12 minutes with 11 processes) |
+| `src/sim/run_drift_10yr.py --n-sims 100` | The ten-year check |
+| `src/sim/impact_check.py` | Wins per factor |
+| `src/sim/plot_phase4b.py` | The charts, from the three runs above |
+| `src/sim/capture_ui.py` | The terminal pictures |
+| `-m pytest -v` | All tests. Run the first five commands before it |
 
-```powershell
-.venv\Scripts\python src/sim/plot_phase4b.py
-```
-
-Both start from the real end of 2025 and simulate 2026 first without reporting it.
-`--n-sims`, `--workers` and `--base-seed` change the run; the number of workers
-never changes the result. Try `--n-sims 14` first to see how long yours takes.
-
-To see how many wins each factor is worth (quarterback, lineup, aging, trades,
-draft, injuries, owner, GM, coach and weather), before drawing the charts:
-
-```powershell
-.venv\Scripts\python src/sim/impact_check.py
-```
-
-**16. Verify everything.** All tests should pass:
-
-```powershell
-.venv\Scripts\python -m pytest -v
-```
-
-## Using the dataset
-
-- `home_*` and `away_*` columns describe each team **before** kickoff.
-- `home_score` and `away_score` are the prediction targets.
-- `def_*` stats are what a team allowed, so lower `def_epa` is better.
-- `temp` and `wind` come from the written game report when it has them, else from
-  the schedule. Outdoor games with neither get a typical earlier value and
-  `weather_imputed = 1`.
-- `game_id` keeps nflverse's original codes (for example `2015_01_CIN_OAK`);
-  the team columns use current codes.
-
-- `team_week_features.parquet` adds the coaches, the `h2h_*` features (from the
-  home coach's side) and `home_`/`away_` owner and GM tiers. It is not scaled;
-  `team_week_features_scaled.parquet` is, with means and scales saved in
-  `feature_scaler.json`.
-- `*_win_pct` is a career rate since 1999, shrunk toward 0.5.
-- Start years for people hired before 2015 are in
-  `data/org_history_pre2015.csv`; some are marked `unverified`.
-- The tiers are hand-assigned; `data/org_archetypes_sources.md` gives the
-  reasoning and marks what is unverified.
-
-## Loading the training data
-
-```python
-from src.model.dataset import get_dataloaders, inverse_transform_predictions
-
-train_loader, val_loader, test_loader, scalers, schema = get_dataloaders(
-    batch_size=64, seq_len=8)
-```
-
-- Each batch is a dict: `home_seq`, `away_seq`, `context`, the scaled targets
-  `y_score` and `y_box`, their unscaled `*_raw` versions, and `game_id`.
-- Sequences run oldest to newest. Teams with fewer than `seq_len` earlier games
-  have all-zero steps on the left.
-- `inverse_transform_predictions(y_score, y_box, scalers)` turns model outputs
-  back into points, yards, touchdowns and turnovers.
-- In `nn_master_games.parquet`, the box-score and `*_post_*` columns describe the
-  game itself, so use them only as history for later games.
-
-## Simulating with the GRU
-
-```python
-from src.sim.development import PlayerDevelopment
-from src.sim.gru_predictor import GRUScorePredictor
-
-predictor = GRUScorePredictor(league=league)  # loads real history before league.season
-sim = SeasonSimulator(league, rng, events=EmpiricalEventEngine.from_file(),
-                      predictor=predictor,
-                      development=PlayerDevelopment.from_file())
-
-home, away, box = predictor.predict_game_with_box(
-    league.teams["KC"], league.teams["BUF"], {}, rng)
-```
-
-- Use one predictor per simulated league: it keeps the league scoring level.
-- Rosters are learned: who is available and how good they are become the same
-  inputs the model was trained on, so injuries, trades, drafts and aging reach the
-  score. Without `development`, players never get better or worse. Neutral sites are handled by rule. See the notes at the top of
-  [gru_predictor.py](src/sim/gru_predictor.py).
-- The model was trained on 2015-2022, so backtests of those seasons are not
-  out of sample.
-- V1's 14.5 is the average of margin error and total error, half the size of this
-  project's headline "combined error". `evaluate.py` prints both; only
-  `v1_combined_error` may be compared with V1 or the ESPN analysts.
-
-## Watch a season in the terminal
-
-A Retro Bowl style show of the simulator, after steps 1 to 8. It is a prototype,
-runs on Windows only and needs a window of at least 80x24.
-
-```powershell
-.venv\Scripts\python spikes/season_show.py
-```
-
-Scores, injuries, trades and standings come from the simulator. The plays on the
-field, the game clock and the names of drafted players are made up. Add a number,
-such as `7`, to replay the same league. The keys are listed on screen.
-
-## Troubleshooting
-
-- **Tests fail with `FileNotFoundError`:** run steps 1 to 15 first.
-- **`ModuleNotFoundError`:** use the `.venv` Python shown above, not your system
-  Python.
+Run each with `.venv\Scripts\python` in front. The [pipeline guide](docs/pipeline.md)
+explains every step, the [build plan](PROJECT_PLAN.md) records each phase, and
+[CLAUDE.md](CLAUDE.md) has the project rules.

@@ -1,4 +1,4 @@
-"""Fit the injury, trade, retirement and draft models from nflverse history.
+"""Fit the injury, trade, retirement, staff and draft models from nflverse history.
 
 Writes data/processed/event_params.json, which the event engine loads.
 Injury lengths are in calendar weeks (byes included), the unit the simulator
@@ -28,6 +28,7 @@ from src.data.rookie_impact import (
 from src.data.roster_strength import BACKFILLED_SEASON, preseason_impacts
 from src.sim.engine import QUESTIONABLE_PLAYS
 from src.sim.positions import POSITIONS, position_bucket
+from src.sim.seeder import snap_impact
 
 ROOT = Path(__file__).resolve().parents[2]
 RAW_DIR = ROOT / "data" / "raw"
@@ -54,6 +55,7 @@ TRADE_LOAD_EDGES = [-0.01, 0.25, 0.6, 9.0]
 ESTABLISHED = 0.25  # season snap share that marks a player as established
 TRADE_WEEKS = 8
 RECENT_SEASONS = 5
+THIS_SEASON_WEIGHT = 0.65  # of the record that gets a coach fired; the rest is last year's
 
 
 def load_raw(raw_dir=RAW_DIR, through=SEASONS[-1]) -> dict:
@@ -420,12 +422,16 @@ def fit_trades(tables, info, loads, archetypes, through) -> dict:
 
 
 def logistic_fit(x, y, iterations=50) -> list[float]:
-    """Unpenalized [intercept, slope] of P(y=1 | x), by Newton's method."""
-    x = np.asarray(x, dtype=float)
+    """Unpenalized [intercept, slope, ...] of P(y=1 | x), by Newton's method.
+
+    ``x`` is one variable, or a column for each.
+    """
+    x = np.asarray(x, dtype=float).reshape(len(x), -1)
     y = np.asarray(y, dtype=float)
-    centre = x.mean()
-    design = np.column_stack([np.ones_like(x), x - centre])
-    beta = np.array([np.log(y.mean() / (1 - y.mean())), 0.0])
+    centre = x.mean(axis=0)
+    design = np.column_stack([np.ones(len(x)), x - centre])
+    beta = np.zeros(design.shape[1])
+    beta[0] = np.log(y.mean() / (1 - y.mean()))
     for _ in range(iterations):
         p = 1 / (1 + np.exp(-design @ beta))
         hessian = design.T @ (design * (p * (1 - p))[:, None])
@@ -433,7 +439,7 @@ def logistic_fit(x, y, iterations=50) -> list[float]:
         beta += step
         if np.abs(step).max() < 1e-10:
             break
-    return [float(beta[0] - beta[1] * centre), float(beta[1])]
+    return [float(beta[0] - beta[1:] @ centre), *map(float, beta[1:])]
 
 
 def fit_retirements(tables, info, loads, through) -> dict:
@@ -442,14 +448,36 @@ def fit_retirements(tables, info, loads, through) -> dict:
     Fitted on players who had already been established, because most departures
     are young players being cut. A player counts as gone only if they are absent
     for the two following seasons.
+
+    ``by_role`` covers everyone on a 53-man roster instead, established or not, by
+    age and impact (rated as in ``snap_impact``, like the simulator's players). Here
+    a player is gone after his last season on a 53, even if he then hangs on to a
+    practice squad, because the simulator has none.
     """
     data = info.copy()
     data["load"] = loads.reindex(pd.MultiIndex.from_frame(
         data[["gsis_id", "season"]])).fillna(0).to_numpy()
     data = data.sort_values(["gsis_id", "season"])
     established = data.groupby("gsis_id")["load"].cummax() >= ESTABLISHED
-    data = data[established & data["age"].between(20, 46)
-                & (data["season"] <= through - 2)]
+    known = data["age"].between(20, 46) & (data["season"] <= through - 2)
+    rosters = tables["rosters_weekly"]
+    ids = (rosters[["pfr_id", "gsis_id"]].dropna()
+           .drop_duplicates("pfr_id").set_index("pfr_id")["gsis_id"])
+    impact = pd.concat({
+        season: snap_impact(tables["snap_counts"], season + 1)["impact"].rename(ids)
+        for season in sorted(tables["snap_counts"]["season"].unique())})
+    impact = impact[~impact.index.duplicated()].swaplevel()
+    active = rosters[(rosters["game_type"] == "REG")
+                     & rosters["status"].isin(["ACT", "INA"])
+                     & (rosters["season"] != BACKFILLED_SEASON)]
+    keys = pd.MultiIndex.from_frame(data[["gsis_id", "season"]])
+    last_active = active.groupby("gsis_id")["season"].max()
+    everyone = data.assign(
+        impact=impact.reindex(keys).fillna(0).to_numpy(),
+        exit=data["season"] == data["gsis_id"].map(last_active))[
+        known & keys.isin(pd.MultiIndex.from_frame(active[["gsis_id", "season"]]))
+        & ~data["bucket"].isin(["QB", "ST"])]
+    data = data[established & known]
 
     def fit(rows):
         return logistic_fit(rows["age"], rows["exit"])
@@ -470,8 +498,46 @@ def fit_retirements(tables, info, loads, through) -> dict:
     counts = counts[counts.index >= 2021]
     return {
         "curves": curves,
+        "by_role": logistic_fit(everyone[["age", "impact"]], everyone["exit"]),
         "midseason_per_season": float(counts.mean()) if len(counts) else 2.0,
         "player_seasons_observed": int(len(data)),
+    }
+
+
+def fit_staff(schedules, archetypes, through) -> dict:
+    """How often a coach or general manager is gone a year later, by record.
+
+    Compares who opened each season with who opens the next. The record is a
+    weighted mean of the season between them and the one before that.
+    """
+    results = game_results(schedules)
+    won = results.groupby(["team", "season"])["result"].mean()
+    coaches = {}
+    for row in schedules.sort_values(["season", "week"]).itertuples(index=False):
+        for team, coach in ((row.home_team, row.home_coach), (row.away_team, row.away_coach)):
+            coaches.setdefault((TEAM_MAP.get(team, team), row.season), coach)
+    managers = {(r.team, s): r.gm_name for r in archetypes.itertuples(index=False)
+                for s in range(r.season_start, r.season_end + 1) if s <= through}
+    recent, fired = [], {"coach": [], "gm": []}
+    for team, season in won.index:
+        if season >= through or (team, season - 1) not in won.index:
+            continue
+        recent.append(THIS_SEASON_WEIGHT * won[team, season]
+                      + (1 - THIS_SEASON_WEIGHT) * won[team, season - 1])
+        for kind, holders in (("coach", coaches), ("gm", managers)):
+            fired[kind].append(holders[team, season] != holders[team, season + 1])
+
+    ordered = archetypes[archetypes["season_start"] <= through].sort_values(
+        ["team", "season_start"])
+    before = ordered.groupby("team")["gm_name"].shift()
+    hired = ordered.loc[before.notna() & (before != ordered["gm_name"]),
+                        "gm_aggressiveness_tier"].value_counts(normalize=True)
+    return {
+        "this_season_weight": THIS_SEASON_WEIGHT,
+        "coach": logistic_fit(recent, fired["coach"]),
+        "gm": logistic_fit(recent, fired["gm"]),
+        "new_gm_tiers": {str(t): float(hired.get(t, 0)) for t in (1, 2, 3)},
+        "team_seasons_observed": len(recent),
     }
 
 
@@ -525,6 +591,7 @@ def fit(tables, picks, draft_snaps, archetypes, through) -> dict:
                                  starting_quarterbacks(tables["schedules"])),
         "trades": fit_trades(tables, info, loads, archetypes, through),
         "retirements": fit_retirements(tables, info, loads, through),
+        "staff": fit_staff(tables["schedules"], archetypes, through),
         "draft": fit_draft(picks, draft_snaps, info, through),
     }
 

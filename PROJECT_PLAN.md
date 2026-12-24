@@ -112,7 +112,7 @@ Injuries were fitted on 2016–2023 only; 2024–2025 was scored once, 200 simul
 1. **Player values** (`src/data/player_value.py`): every player rated per game from play-by-play, on one scale. Offensive linemen can only be given their line's results.
 2. **Impact buckets** (`src/data/player_outlook.py`): the chance of a very negative, negative, neutral, positive or very positive season, from impact rating, form, age, contract, team changes and missed games. Fitted on 2015-2022 careers; on 2023, unseen, expected and actual values correlate 0.2-0.75 by position. Missed games did not change how well players perform afterwards.
 3. **Simulator** (`src/sim/development.py`): each player draws a bucket every season, and again when traded mid-season. About 40 offseason trades a year were added.
-4. **Model:** retrained with quarterback, skill, line, front and secondary value. Chosen on 2023, scored once on 2024-2025: winners 70.0% (Phase 3.5 67.8%, Vegas 68.2%), combined error 20.10 (20.20, 19.78). Neither gap is large enough to rule out luck.
+4. **Model:** retrained with quarterback, skill, line, front and secondary value. Chosen on 2023, scored once on 2024-2025: winners 69.9% (Phase 3.5 67.8%, Vegas 68.2%), combined error 20.10 (20.20, 19.78). Neither gap is large enough to rule out luck.
 5. **What factors are worth** (`src/sim/impact_check.py`, wins, good against bad version): other starters a bucket up or down 3.7, quarterback's year 1.7, prime against aging starters 1.1, six injured starters 1.0, two stars traded 0.9, coach 0.9, quarterback out 0.9, owner 0.6, GM 0.4, three rookies 0.4 a season. In a single simulated season players explain 12-16% of the variance in wins, owner and GM tiers 3-5%.
 6. **Backtest 2024-2025** (200 runs each; Phase 4A in brackets): win correlation 0.48 (0.39), win MAE 2.68 (2.72), playoff Brier 0.213 (0.225).
 7. **10-year check:** passed. PPG 22.9 in years 1 and 10, win-total SD 2.8.
@@ -126,6 +126,16 @@ Injuries were fitted on 2016–2023 only; 2024–2025 was scored once, 200 simul
 * Scrolling midweek news ticker (injuries, practice reports, Tuesday trades, surprise retirements, draft picks).
 * Season standings and playoff bracket view.
 * Built jointly by both developers as a clean visual layer on top of `SeasonSimulator` without modifying core simulation math.
+
+### Phase 5 Release: Simulator Polish, Player Box Scores & Sim Bowl (`phase5-final-release`)
+
+The score model is the locked Phase 4C one, and 2024-2025 was not used for any choice. New rates are fitted on 2015-2023.
+
+1. **Win spread:** each team draws a hidden season-long swing (`SEASON_SWING`, 3 points of margin) and game noise shrinks to match. Win-total SD 2.8 before, 3.3 now, with margins (11.3) and scoring (22.9) unchanged. The release target was 3.2-3.5. Real 2015-2023 seasons average 3.0, which a swing of 2 would match (`src/sim/calibrate_spread.py`).
+2. **Roster age:** players now leave the league by age and role, counted from their last season on a 53-man roster, and aging backups lose close calls to younger ones. Average age 27.1 before, 26.3 now (26.1 in 2027, 26.4 from 2032); real 26.0.
+3. **Front offices:** coaches and general managers are fired at real rates given two years of results. About seven coaches change a year, as in real seasons. This did **not** loosen the grip of the 2025 ratings on far-off forecasts: owner and GM tiers explain 81% of the spread in teams' mean 2029 wins (78% before, on the same measure), because owners do not change. That spread is small, though: an SD of 0.5 wins.
+4. **Player box scores** (`src/sim/stat_allocator.py`): off by default. They add up to the final score exactly, use only healthy players and never change a result.
+5. **Sim Bowl** (`src/sim/season_show.py`) now runs on the trained model and shows real scorers, box scores, leaders and the MVP race. `run_sim.py` starts it, or prints a season.
 
 ---
 

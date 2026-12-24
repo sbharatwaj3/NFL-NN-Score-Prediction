@@ -349,7 +349,21 @@ def seed_finished_season(season: int, org_path=ARCHETYPES) -> LeagueState:
         team.stat_state = {"games": len(rows), **values.sum().to_dict()}
     league.stat_model = _stat_model(season + 1)
     attach_careers(league, season, finished=True)
+    for code, share in _win_shares(schedules, season - 1).items():
+        league.teams[code].prior_win_pct = share
     return league
+
+
+def _win_shares(schedules, season) -> dict:
+    """team -> share of its regular-season games won, {} for an unknown season."""
+    games = ce.completed_games(schedules[schedules["season"] == season])
+    games = games[games["game_type"] == "REG"]
+    margin = (games["home_score"] - games["away_score"]).to_numpy()
+    results = pd.DataFrame({
+        "team": [*games["home_team"], *games["away_team"]],
+        "won": np.concatenate([(margin > 0) + 0.5 * (margin == 0),
+                               (margin < 0) + 0.5 * (margin == 0)])})
+    return results.groupby("team")["won"].mean().to_dict()
 
 
 def _assemble(season, players, org_path, h2h_before, last_coach=False) -> LeagueState:

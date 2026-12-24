@@ -28,7 +28,7 @@ from src.data.player_outlook import PEAK_AGE
 from src.data.player_value import VALUE_GROUPS
 from src.sim import monte_carlo as mc
 from src.sim.development import PlayerDevelopment
-from src.sim.event_engine import PARAMS_PATH, EmpiricalEventEngine
+from src.sim.event_engine import EmpiricalEventEngine, load_params
 
 OUTPUT = Path(__file__).resolve().parents[2] / "data" / "processed" / "phase4c_impact.json"
 TREATED = mc.TEAMS[::4]
@@ -130,8 +130,7 @@ FACTORS = {
 def _start(snapshot):
     import torch
     torch.set_num_threads(1)
-    mc._shared.update(snapshot=snapshot,
-                      params=json.loads(PARAMS_PATH.read_text(encoding="utf-8")))
+    mc._shared.update(snapshot=snapshot, params=load_params())
 
 
 def _play(job):

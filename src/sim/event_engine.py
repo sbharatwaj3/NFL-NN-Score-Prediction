@@ -28,6 +28,19 @@ TRADE_WEEKS = 8
 SEASON_TUESDAYS = 23  # regular season plus playoffs, for in-season retirements
 
 
+def load_params(path=PARAMS_PATH) -> dict:
+    """The fitted parameters. An outdated file would quietly drop newer rules."""
+    path = Path(path)
+    if not path.exists():
+        raise FileNotFoundError(
+            f"{path} is missing; run `python src/sim/fit_event_models.py`")
+    params = json.loads(path.read_text(encoding="utf-8"))
+    if "staff" not in params or "by_role" not in params["retirements"]:
+        raise ValueError(
+            f"{path} is outdated; run `python src/sim/fit_event_models.py` again")
+    return params
+
+
 @lru_cache(maxsize=None)
 def rate_bucket(position: str) -> str:
     """Parameter bucket for a player.
@@ -55,11 +68,7 @@ class EmpiricalEventEngine(EventEngine):
 
     @classmethod
     def from_file(cls, path=PARAMS_PATH):
-        path = Path(path)
-        if not path.exists():
-            raise FileNotFoundError(
-                f"{path} is missing; run `python src/sim/fit_event_models.py`")
-        return cls(json.loads(path.read_text(encoding="utf-8")))
+        return cls(load_params(path))
 
     # ------------------------------------------------------------- injuries
     def injury_probability(self, player, in_game: bool, starter=True) -> float:
@@ -203,13 +212,50 @@ class EmpiricalEventEngine(EventEngine):
         moved.update((player.player_id, depth.player_id))
         return league.trade(seller, player, buyer, depth)
 
+    # --------------------------------------------------- coaches and managers
+    def roll_staff_changes(self, league, rng):
+        """The worse the last two seasons, the likelier a firing. Owners stay."""
+        model = self.params.get("staff")
+        if model is None:
+            return []
+        events = []
+        for code in sorted(league.teams):
+            team = league.teams[code]
+            recent = (model["this_season_weight"] * team.win_pct
+                      + (1 - model["this_season_weight"]) * team.prior_win_pct)
+            coach, gm, tier = rng.random(3)
+            for draw, kind in ((coach, "coach"), (gm, "gm")):
+                intercept, slope = model[kind]
+                if draw >= 1 / (1 + np.exp(-(intercept + slope * recent))):
+                    continue
+                if kind == "coach":
+                    events.append(league.hire_coach(code))
+                else:
+                    shares = np.cumsum([model["new_gm_tiers"][str(t)] for t in (1, 2, 3)])
+                    events.append(league.hire_gm(
+                        code, 1 + min(int(np.searchsorted(shares, tier)), 2)))
+        return events
+
     # ---------------------------------------------------------- retirements
-    def retirement_probability(self, position: str, age: int) -> float:
-        chance = self._retirement_chances.get((position, age))
+    def retirement_probability(self, position: str, age: int, impact=None) -> float:
+        """Chance of leaving the league after a season at this age.
+
+        With ``impact``, depth players leave much sooner than starters. Quarterbacks
+        and specialists follow their position's curve whatever their snaps.
+        """
+        model = self.params["retirements"]
+        bucket = rate_bucket(position)
+        if bucket in ("QB", "ST") or "by_role" not in model:
+            impact = None
+        key = bucket, age, impact
+        chance = self._retirement_chances.get(key)
         if chance is None:
-            intercept, slope = self.params["retirements"]["curves"][rate_bucket(position)]
-            chance = float(1 / (1 + np.exp(-(intercept + slope * age))))
-            self._retirement_chances[position, age] = chance
+            if impact is None:
+                intercept, slope = model["curves"][bucket]
+                score = intercept + slope * age
+            else:
+                score = np.dot(model["by_role"], (1, age, impact))
+            chance = self._retirement_chances[key] = float(1 / (1 + np.exp(-score)))
         return chance
 
     def roll_retirements(self, league, is_offseason, rng):
@@ -222,8 +268,10 @@ class EmpiricalEventEngine(EventEngine):
             pools.append((None, league.free_agents))
             years_back = 1
         players = [(code, p) for code, pool in pools for p in pool]
-        chances = [self.retirement_probability(p.position, p.age - years_back)
-                   for _, p in players]
+        # In season only the odd veteran retires; depth players leave in summer.
+        chances = [self.retirement_probability(
+            p.position, p.age - years_back, p.impact_rating if is_offseason else None)
+            for _, p in players]
         scale = 1.0
         if not is_offseason:
             expected = sum(chances)

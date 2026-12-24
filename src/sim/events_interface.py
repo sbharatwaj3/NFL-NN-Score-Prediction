@@ -11,7 +11,7 @@ Rules every implementation must follow:
    ``np.random.*`` globals, no clock. Do not iterate over sets (their order
    differs between runs); iterate lists, or ``sorted(league.teams)``.
 2. Change state only through ``LeagueState``: ``injure``, ``retire``, ``sign``,
-   ``release``, ``trade``, ``new_player``. For rookies, append the player from
+   ``release``, ``trade``, ``new_player``, ``hire_coach``, ``hire_gm``. For rookies, append the player from
    ``new_player`` to a roster yourself.
 3. Return every ``SimEvent`` for what you changed, in order. The helpers build
    the event for you but do not log it; the engine appends your list to
@@ -75,6 +75,15 @@ class EventEngine(ABC):
 
         Optional, with the same rules as ``roll_trades``. The records are still
         those of the season just played.
+        """
+        return []
+
+    def roll_staff_changes(self, league: LeagueState,
+                           rng: np.random.Generator) -> list[SimEvent]:
+        """Coaches and general managers fired and replaced after a season.
+
+        Optional. Called first in the offseason, while the records are still those
+        of the season just played.
         """
         return []
 

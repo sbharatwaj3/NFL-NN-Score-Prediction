@@ -29,7 +29,7 @@ from src.data.constants import TEAM_MAP
 from src.sim import seeder
 from src.sim.development import PlayerDevelopment
 from src.sim.engine import SeasonSimulator
-from src.sim.event_engine import PARAMS_PATH, EmpiricalEventEngine
+from src.sim.event_engine import EmpiricalEventEngine, load_params
 from src.sim.models import DIVISIONS
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -101,7 +101,7 @@ def _simulate(job) -> dict:
 def simulate_seasons(seasons, n_sims, base_seed=0, workers=10) -> dict:
     """season -> list of ``n_sims`` records. The seed of a run is its own, so the
     result does not depend on ``workers``."""
-    params = json.loads(PARAMS_PATH.read_text(encoding="utf-8"))
+    params = load_params()
     jobs = [(season, run, base_seed, params)
             for season in seasons for run in range(n_sims)]
     with mp.get_context("spawn").Pool(min(workers, len(jobs))) as pool:
@@ -211,7 +211,7 @@ def main(argv=None):
     parser.add_argument("--seasons", type=int, nargs="+", default=list(SEASONS))
     parser.add_argument("--output", type=Path, default=OUTPUT)
     args = parser.parse_args(argv)
-    fitted = json.loads(PARAMS_PATH.read_text(encoding="utf-8"))["through_season"]
+    fitted = load_params()["through_season"]
     if fitted >= min(args.seasons) and args.output == OUTPUT:
         parser.error(f"event_params.json was fitted through {fitted}")
 

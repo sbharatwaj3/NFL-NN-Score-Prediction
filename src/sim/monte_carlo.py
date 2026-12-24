@@ -12,7 +12,6 @@ number of workers nor the number of rollouts.
 Runs are headless: events are counted, not kept, so memory stays flat.
 """
 
-import json
 import os
 import pickle
 import sys
@@ -26,7 +25,7 @@ from src.sim import seeder
 from src.sim.backtest_2024_2025 import season_record
 from src.sim.development import PlayerDevelopment
 from src.sim.engine import SeasonSimulator
-from src.sim.event_engine import PARAMS_PATH, EmpiricalEventEngine
+from src.sim.event_engine import EmpiricalEventEngine, load_params
 from src.sim.gru_predictor import GRUScorePredictor
 from src.sim.models import DIVISIONS
 
@@ -228,7 +227,7 @@ def run_rollouts(snapshot, n_sims, last_season, base_seed=0, workers=None,
                  final_offseason=False, progress=True):
     """Return (rollouts in ID order, timing)."""
     workers = min(workers or default_workers(), n_sims)
-    params = json.loads(PARAMS_PATH.read_text(encoding="utf-8"))
+    params = load_params()
     jobs = [(i, base_seed, last_season, final_offseason) for i in range(n_sims)]
     results, last = [None] * n_sims, -1
     started = time.perf_counter()

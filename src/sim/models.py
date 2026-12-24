@@ -215,6 +215,7 @@ class Team:
     division: str
     roster: list = field(default_factory=list)
     head_coach: str = "Unknown"
+    prior_win_pct: float = 0.5  # last season's
     gm_tier: int = 2
     owner_tier: int = 2
     wins: int = 0
@@ -295,6 +296,7 @@ class Game:
     away_score: int | None = None
     context: dict = field(default_factory=dict)
     calendar_week: int = 0  # Mon-Sun week the game is played in
+    box: dict | None = None  # stat_allocator.py's box score, when players are tracked
 
     def __post_init__(self):
         # A Monday or Tuesday game is played after its week's Sunday.
@@ -307,7 +309,8 @@ class SimEvent:
     season: int
     week: int
     day: str
-    event_type: str  # INJURY RECOVERY TRADE RETIREMENT DRAFT GAME SIGNING
+    # INJURY RECOVERY TRADE RETIREMENT DRAFT GAME SIGNING COACH GM TOUCHDOWN
+    event_type: str
     team: str | None
     description: str
     payload: dict = field(default_factory=dict)  # JSON-serialisable values only
@@ -384,6 +387,18 @@ class LeagueState:
         return self.event(
             "SIGNING", team, f"{team} release {player.name} ({player.position})",
             player_id=player.player_id, years=0, kind="release")
+
+    def hire_coach(self, team) -> SimEvent:
+        """Replace the head coach with a generated one, new to every opponent."""
+        old = self.teams[team].head_coach
+        new = self.teams[team].head_coach = f"SIM-{self.season + 1}-{team}"
+        return self.event("COACH", team, f"{team} replace {old}", old=old, new=new)
+
+    def hire_gm(self, team, tier) -> SimEvent:
+        """Replace the general manager with one of this aggressiveness tier."""
+        old, self.teams[team].gm_tier = self.teams[team].gm_tier, int(tier)
+        return self.event("GM", team, f"{team} hire a new general manager",
+                          old_tier=old, new_tier=int(tier))
 
     def trade(self, team_a, player_a, team_b, player_b) -> SimEvent:
         """Swap one player each way; roster sizes are unchanged."""
