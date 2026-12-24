@@ -18,6 +18,12 @@ class ScorePredictor(ABC):
         from ``rng``. A playoff game must not end level.
         """
 
+    def start_season(self, league, rng: np.random.Generator) -> None:
+        """Called once before each season's first game.
+
+        Predictors that draw something for a whole season override this.
+        """
+
     def record_result(self, home: Team, away: Team, context: dict,
                       home_score: int, away_score: int) -> None:
         """Told each final score before the teams' stats take the game in.

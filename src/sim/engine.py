@@ -15,12 +15,17 @@ from src.sim.predictor import BaselineScorePredictor
 from src.sim.schedule import (DAYS, generate_schedule, load_real_schedule,
                               playoff_games, playoff_seeds)
 from src.sim.seeder import FREE_AGENT_POOL, set_strength_reference
+from src.sim.stat_allocator import SeasonStats, StatAllocator, describe_touchdown
 
 TRADE_DEADLINE_WEEK = 8
 QUESTIONABLE_PLAYS = 0.75
 RE_SIGN_CHANCE = 0.6
 ROOKIE_SPOTS = 7  # left open in free agency for the draft class
 REPLACEMENT_IMPACT, REPLACEMENT_AGE = 0.05, 23
+# In the offseason a backup loses this much appeal for each year past the age, since
+# teams fill the bottom of a roster with cheap young players. Set so that roster age
+# and rookies per team match real Week 1 rosters of 2016-2023.
+BACKUP_BELOW, BACKUP_AGE, YEARLY_COST = 0.6, 25, 0.12
 FIRST_GAME_REST = 7  # days, as nflverse records a season opener
 ROLE_WEIGHT = 0.5  # how far a new season's depth chart moves a player's impact
 # offence stat -> the opponent's defensive stat it becomes
@@ -41,11 +46,14 @@ class SeasonResult:
 
 class SeasonSimulator:
     def __init__(self, league: LeagueState, rng, events=None, predictor=None,
-                 development=None):
+                 development=None, track_player_stats: bool = False):
         """``rng`` is a ``np.random.Generator``; it is the only randomness.
 
         ``development`` is a ``PlayerDevelopment``. Without one, players keep the
         value they came with.
+
+        ``track_player_stats`` gives every game a box score (``Game.box``), logs
+        touchdowns and keeps season totals in ``stats``. Results stay the same.
         """
         self.league = league
         self.rng = rng
@@ -56,6 +64,10 @@ class SeasonSimulator:
         self.development = development
         self._drawn = None  # the season the players' buckets were drawn for
         self._role_shares = self._depth_profile()
+        self.stats = None  # SeasonStats of the season being played
+        self._allocator = StatAllocator.from_file() if track_player_stats else None
+        # A stream of its own, taken without using up any of ``rng``.
+        self._stats_rng = rng.spawn(1)[0] if track_player_stats else None
 
     def _depth_profile(self):
         """group -> mean impact of the 1st, 2nd, ... player on a depth chart."""
@@ -99,6 +111,9 @@ class SeasonSimulator:
             raise RuntimeError("season already played: call run_offseason() first")
         set_strength_reference(league)
         self._draw_buckets()
+        self.predictor.start_season(league, self.rng)
+        if self._allocator:
+            self.stats = SeasonStats()
         regular = list(league.schedule)
         calendar_week = max(g.calendar_week for g in regular)
         for week in range(1, calendar_week + 1):
@@ -232,8 +247,14 @@ class SeasonSimulator:
         league = self.league
         home, away = league.teams[game.home_team], league.teams[game.away_team]
         game.context = self._context(game, home, away)
-        home_score, away_score = (int(s) for s in self.predictor.predict_game(
-            home, away, game.context, self.rng))
+        predicted = None  # the model's box score, if it has one
+        if self._allocator and hasattr(self.predictor, "predict_game_with_box"):
+            home_score, away_score, predicted = self.predictor.predict_game_with_box(
+                home, away, game.context, self.rng)
+        else:
+            home_score, away_score = self.predictor.predict_game(
+                home, away, game.context, self.rng)
+        home_score, away_score = int(home_score), int(away_score)
         if game.is_playoff and home_score == away_score:  # whatever the model says
             if self.rng.random() < 0.5:
                 home_score += 3
@@ -266,6 +287,22 @@ class SeasonSimulator:
             "GAME", game.home_team,
             f"{game.away_team} {away_score} at {game.home_team} {home_score}",
             **payload)])
+        if self._allocator:
+            self._box_score(game, predicted)
+
+    def _box_score(self, game, predicted):
+        """Hand the final score out to the players who were fit to play."""
+        league = self.league
+        game.box = self._allocator.allocate(game, league, predicted, self._stats_rng)
+        if not game.is_playoff:
+            self.stats.add(game.box)
+        names = {i: line["name"] for side in ("home", "away")
+                 for i, line in game.box[side]["players"].items()}
+        self._log([league.event(
+            "TOUCHDOWN", play["team"], describe_touchdown(play, names.get),
+            game_id=game.game_id, player_id=play["scorer"], passer_id=play["passer"],
+            how=play["how"], yards=play["yards"], points=play["points"], t=play["t"])
+            for play in game.box["scoring"] if play["kind"] == "TD"])
 
     def _context(self, game, home, away):
         context = dict(game.context, week=game.week, is_playoff=game.is_playoff)
@@ -332,19 +369,27 @@ class SeasonSimulator:
 
     # -- rosters --------------------------------------------------------------
 
+    @staticmethod
+    def _offseason_worth(player):
+        """``appeal``, less what an aging backup costs against a young one."""
+        if player.impact_rating >= BACKUP_BELOW:
+            return player.appeal
+        return player.appeal - YEARLY_COST * max(player.age - BACKUP_AGE, 0)
+
     def _sign_one(self, team, group, kind, years=1):
         """Sign the best free agent (of ``group`` if given), else a replacement."""
         pool = [p for p in self.league.free_agents
                 if p.available and (group is None or p.group == group)]
         if pool:
-            player = max(pool, key=lambda p: p.appeal)
+            player = max(pool, key=self._offseason_worth if kind == "free_agent"
+                         else lambda p: p.appeal)
         else:
             player = self.league.new_player(
                 group or "DB", REPLACEMENT_IMPACT, REPLACEMENT_AGE)
         self._log([self.league.sign(team.team, player, years, kind)])
         return player
 
-    def _cut_one(self, team, keep=None):
+    def _cut_one(self, team, keep=None, worth=lambda p: p.appeal):
         """Release the weakest player whose group can spare him."""
         available = [p for p in team.roster if p.available]
         counts, healthy = {}, {}
@@ -358,7 +403,7 @@ class SeasonSimulator:
         if not spare:
             return False
         self._log([self.league.release(
-            team.team, min(spare, key=lambda p: p.appeal))])
+            team.team, min(spare, key=worth))])
         return True
 
     def _fill_rosters(self, kind="depth"):
@@ -383,6 +428,7 @@ class SeasonSimulator:
         league.week, league.day, league.activity = 0, "Mon", "practice"
         if self.development:
             self.development.end_season(league)
+        self._log(self.events.roll_staff_changes(league, rng))
         self._age_players()
         self._log(self.events.roll_retirements(league, True, rng))
         self._re_sign()
@@ -443,7 +489,8 @@ class SeasonSimulator:
 
     def _finalize_rosters(self):
         for team in self._teams():
-            while len(team.roster) > ROSTER_SIZE and self._cut_one(team):
+            while len(team.roster) > ROSTER_SIZE and self._cut_one(
+                    team, worth=self._offseason_worth):
                 pass
         self._fill_rosters(kind="free_agent")
         self._assign_roles()
@@ -481,5 +528,6 @@ class SeasonSimulator:
             if team.stat_state:
                 team.rolling_stats = dict(team.preseason_stats)
                 team.stat_state = {}
+            team.prior_win_pct = team.win_pct
             team.wins = team.losses = team.ties = 0
             team.points_for = team.points_against = 0

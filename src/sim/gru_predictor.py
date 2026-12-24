@@ -14,7 +14,11 @@ is missing and how good the available lineup looks, so injuries, trades, drafts 
 aging all reach the score. The pace, matchup and rest inputs come from the team's
 current stats.
 
-Two things are still handled by rule:
+Three things are still handled by rule:
+* ``season_swing``: every season each team draws points of margin it is better or
+  worse all year than its inputs say. Game noise is cut by the same variance, so
+  single games are as unpredictable as the model's 2023 errors, but win totals
+  spread out as far as real ones.
 * ``scoring_anchor`` (see ``__init__``) can hold the league at the training
   scoring level by giving both teams the same offset, which leaves margins and
   winners alone.
@@ -52,12 +56,15 @@ REST_DAYS = 7
 VALUE_COLUMNS = [TEAM_FEATURES.index(f"pre_{name}") for name in VALUES]
 ANCHOR_WINDOW = 256  # recorded games the scoring level is averaged over
 ANCHOR_PRIOR = 32  # games' worth of "no offset needed" to start from
+# Points of margin, chosen with src/sim/calibrate_spread.py.
+SEASON_SWING = 3.0
+SWING_ECHO = 1.75  # a swing also moves later predictions, through the team's results
 
 
 class GRUScorePredictor(ScorePredictor):
     def __init__(self, checkpoint=CHECKPOINT, scalers=SCALERS, schema=SCHEMA,
                  noise_scale=1.0, scoring_anchor=True, league=None,
-                 fast=False):
+                 fast=False, season_swing=SEASON_SWING):
         """``league``, if given, is passed to ``seed_history``.
 
         ``fast`` runs the same weights through ``StackedModel``, for bulk runs.
@@ -90,6 +97,15 @@ class GRUScorePredictor(ScorePredictor):
         # Averaged with its home/away mirror image, so neither side is favoured.
         self._box_per_point = (
             per_point + np.roll(per_point, len(BOX_STATS), axis=0)[:, ::-1]) / 2
+        # What one point of margin does to the 12 values.
+        half = np.array([0.5, -0.5])
+        self._margin_effect = np.concatenate([half, self._box_per_point @ half])
+        self.season_swing = season_swing
+        self._swings = {}  # team -> this season's swing; empty until start_season
+        # A game's margin holds two teams' swings and their echo.
+        self._game_noise = np.linalg.cholesky(
+            covariance + 1e-6 * np.eye(len(covariance))
+            - 2 * SWING_ECHO * season_swing ** 2 * np.outer(self._margin_effect, self._margin_effect))
         self._post_coef = saved["post_stat_coef"].numpy()
         self.noise_scale = noise_scale
         # What a change of quarterback usually costs, for players with no record.
@@ -104,6 +120,12 @@ class GRUScorePredictor(ScorePredictor):
         if league is not None:
             self.seed_history(league)
 
+    def start_season(self, league, rng):
+        """Draw every team's swing for the season, zero on average."""
+        codes = sorted(league.teams)
+        draws = self.season_swing * rng.standard_normal(len(codes))
+        self._swings = dict(zip(codes, draws - draws.mean()))
+
     # -- history --------------------------------------------------------------
 
     def seed_history(self, league, master_path=MASTER, before=None):
@@ -114,6 +136,7 @@ class GRUScorePredictor(ScorePredictor):
         before = league.season if before is None else before
         self._levels.clear()
         self._pending.clear()
+        self._swings = {}
         master = pd.read_parquet(master_path)
         log = build_team_log(master[master["season"] < before])
         for code, team in league.teams.items():
@@ -280,6 +303,9 @@ class GRUScorePredictor(ScorePredictor):
         level = float(values[:2].mean())
         shift = np.full(2, self._offset())
         values = values + np.concatenate([shift, self._box_per_point @ shift])
+        if self._swings:
+            values = values + self._margin_effect * (
+                self._swings[home.team] - self._swings[away.team])
         return values, level
 
     @staticmethod
@@ -305,8 +331,9 @@ class GRUScorePredictor(ScorePredictor):
         expected, level = self._expected(home, away, context)
         values = expected
         if rng is not None and self.noise_scale:
+            noise = self._game_noise if self._swings else self._noise
             values = expected + self.noise_scale * (
-                self._noise @ rng.standard_normal(len(expected)))
+                noise @ rng.standard_normal(len(expected)))
         scores = [max(0, int(round(float(v)))) for v in values[:2]]
         scores = [0 if s == 1 else s for s in scores]  # 1 point cannot happen
 

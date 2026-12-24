@@ -1,11 +1,11 @@
-"""PROTOTYPE: a Retro Bowl style terminal show of simulated seasons.
+"""Sim Bowl: a Retro Bowl style terminal show of simulated seasons.
 
-Run from the repo root:  .venv\\Scripts\\python.exe spikes\\season_show.py [seed]
+Run from the repo root:  python run_sim.py --animate --season 2027 [--seed 5]
 
-Each season is simulated first by the untouched engine, then its event log is
-replayed. Scores, injuries, trades and standings are the engine's. Clocks,
-scoring order, the plays on the field and names of generated players are made up.
-Needs README steps 1 to 8 first. Windows only (msvcrt), and has no tests yet.
+Each season is simulated first by the engine with the trained model, then its event
+log is replayed. Scores, scorers, yards, injuries, trades and standings are the
+engine's. The clock, the plays between scores and the names of generated players are
+made up. Windows only (msvcrt).
 """
 
 import math
@@ -19,7 +19,8 @@ from collections import Counter
 from itertools import groupby
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+if __package__ in (None, ""):  # allow running as a plain script
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 W, H, STAGE = 80, 24, 20
 FPS = 24
@@ -258,17 +259,29 @@ class Terminal:
 
 # -- the league, simulated one season ahead of the show ------------------------
 
-class League:
-    """One league that keeps going: a season, its offseason, the next season."""
+FIRST_SEASON = 2026  # the first with no real games
 
-    def __init__(self, seed):
+
+class League:
+    """One league that keeps going: a season, its offseason, the next season.
+
+    It starts from the real end of 2025 and plays the seasons before ``season``
+    without showing them.
+    """
+
+    def __init__(self, seed, season=FIRST_SEASON):
+        import pickle
+
         import numpy as np
+        from src.sim.development import PlayerDevelopment
         from src.sim.engine import SeasonSimulator
         from src.sim.event_engine import EmpiricalEventEngine
-        from src.sim.seeder import seed_league
-        self.state = seed_league(2025)
-        self.sim = SeasonSimulator(self.state, np.random.default_rng(seed),
-                                   events=EmpiricalEventEngine.from_file())
+        from src.sim.monte_carlo import build_snapshot
+        self.state, predictor = pickle.loads(build_snapshot())
+        self.sim = SeasonSimulator(
+            self.state, np.random.default_rng(seed), predictor=predictor,
+            events=EmpiricalEventEngine.from_file(),
+            development=PlayerDevelopment.from_file(), track_player_stats=True)
         self.players = {p.player_id: p for p in self.state.free_agents + [
             p for t in self.state.teams.values() for p in t.roster]}
         create = self.state.new_player
@@ -278,6 +291,10 @@ class League:
             self.players[player.player_id] = player
             return player
         self.state.new_player = new_player
+        self.offseason()
+        while self.state.season < season:
+            self.play()
+            self.offseason()
         self.play()
 
     def play(self):
@@ -292,7 +309,8 @@ class League:
             late = event.payload.get("in_game") and event.day in ("Mon", "Tue")
             return event.week + bool(late), event.day
         self.days = {key: list(items) for key, items
-                     in groupby(self.state.event_log[start:], when)}
+                     in groupby((e for e in self.state.event_log[start:]
+                                 if e.event_type != "TOUCHDOWN"), when)}
 
     def offseason(self):
         start = len(self.state.event_log)
@@ -363,20 +381,14 @@ def ordinal(n):
 
 
 def scoring_plays(game):
-    """Invent a scoring order that adds up to the real final score."""
-    rng = random.Random(game.game_id + str(game.home_score))
-    plays = []
-    for side, total in (("home", game.home_score), ("away", game.away_score)):
-        options = [(abs(t - f * 0.8) + 3 * six + 3 * eight + 6 * safety,
-                    [7] * t + [6] * six + [8] * eight + [3] * f + [2] * safety)
-                   for t in range(total // 7 + 1) for f in range(7)
-                   for six in range(3) for eight in range(2) for safety in range(2)
-                   if 7 * t + 6 * six + 8 * eight + 3 * f + 2 * safety == total]
-        points = min(options)[1] if options else [total]
-        plays += [(side, p) for p in points]
-    rng.shuffle(plays)
-    times = sorted(rng.uniform(0.04, 0.97) for _ in plays)
-    return [(t, side, p) for t, (side, p) in zip(times, plays)]
+    """[(time, side, points, play)] in order, from the game's box score."""
+    return [(p["t"], p["side"], p["points"], p) for p in game.box["scoring"]]
+
+
+def names_in(game):
+    """player_id -> 'J. Chase' for everyone in the box score."""
+    return {i: initial(made_up(line["name"], i)) for side in ("home", "away")
+            for i, line in game.box[side]["players"].items()}
 
 
 def clock(t):
@@ -392,17 +404,40 @@ Tillman Upshaw Whitlock Yancey Zeigler Crosby Delgado Easley Fontaine Gaines Hol
 Jessup Kirkland Langford Moody Nesbitt Okafor Peoples Rollins Stokes Toomer Varner""".split()
 
 
-def full(player):
-    """Generated players only have an id, so give each a made-up name."""
-    if "SIM-" not in player.name:
-        return player.name
-    rng = random.Random(player.player_id)
+def made_up(name, key):
+    """Generated people only have an id, so give each a made-up name."""
+    if "SIM-" not in name:
+        return name
+    rng = random.Random(key)
     return f"{rng.choice('ABCDEFGIJKLMNRSTVWZ')}. {rng.choice(SURNAMES)}"
 
 
-def short(player):
-    first, _, last = full(player).partition(" ")
+def initial(name):
+    first, _, last = name.partition(" ")
     return f"{first[0]}. {last}" if last else first
+
+
+def full(player):
+    return made_up(player.name, player.player_id)
+
+
+def short(player):
+    return initial(full(player))
+
+
+def stat_line(line, width):
+    """What a player did, leaving out the parts that do not fit."""
+    parts = []
+    if line["attempts"]:
+        parts.append(f"{line['completions']}/{line['attempts']}, {line['pass_yards']:,} yds, "
+                     f"{line['pass_td']} TD, {line['interceptions']} INT")
+    for count, yards, scores, word in (("carries", "rush_yards", "rush_td", "car"),
+                                       ("receptions", "rec_yards", "rec_td", "rec")):
+        if line[count] and not (parts and line[scores] == 0 and line["attempts"]):
+            parts.append(f"{line[count]} {word}, {line[yards]:,} yds, {line[scores]} TD")
+    while len("; ".join(parts)) > width:
+        parts.pop()
+    return "; ".join(parts)
 
 
 # -- the show -----------------------------------------------------------------
@@ -424,14 +459,15 @@ class Show:
             "Sat": ["Boarding the team bus", "Skipping curfew", "Checking the wind"],
             "Sun": ["Painting the lines", "Flipping the coin", "Icing the kicker"]}
 
-    def __init__(self, terminal, seed):
-        self.term, self.seed = terminal, seed
+    def __init__(self, terminal, seed, season=FIRST_SEASON):
+        self.term, self.seed, self.first_season = terminal, seed, season
         self.c = Canvas()
         self.team, self.speed, self.paused = "PHI", 1, False
         self.typed, self.note, self.note_until = "", "", 0
         self.busy, self.ticks, self.jump = "Warming up", 0, 0
         self.on_key, self.hints, self.skippable = None, "", False
         self.week, self.fast, self.past = 0, 0, []
+        self.played, self.last_games = [], []  # last_games: the season before
         self.now = time.monotonic
 
     # frames, keys and the shell around every scene
@@ -476,8 +512,8 @@ class Show:
             c.text(3, 22, "type / for a command, like /team KC or /speed 4"
                    ", or /sim 5" if self.week else "you can change teams later with /team",
                    mix(DIM, INK, 0.3))
-        c.text(1, 23, self.hints or "space pause  → skip  n week  p playoffs  s stats"
-                                    "  t my team  +/- speed  q quit", DIM)
+        c.text(1, 23, self.hints or "space pause  → skip  n wk  p playoffs  s teams  l stars"
+                                    "  b box  t team  q quit", DIM)
 
     def say(self, note):
         self.note, self.note_until = note, self.now() + 3
@@ -508,10 +544,16 @@ class Show:
             self.speed = max(self.speed // 2, 1)
         elif key == "q":
             raise Quit
+        elif key in ("s", "t", "l", "b") and not self.week:
+            self.say("The season has not started yet")
         elif key == "s":
             self.league_screen()
         elif key == "t":
             self.team_screen(self.team)
+        elif key == "l":
+            self.leaders_screen()
+        elif key == "b":
+            self.box_screen()
         elif skippable and key in ("RIGHT", "n", "p"):
             self.paused = False
             if key != "RIGHT":
@@ -531,6 +573,10 @@ class Show:
             raise Quit
         elif name == "/stats" and self.week:
             self.league_screen()
+        elif name == "/leaders" and self.week:
+            self.leaders_screen()
+        elif name == "/box" and self.week:
+            self.box_screen()
         elif name == "/sim" and value.isdigit() and self.week:
             self.fast = min(max(int(value), 1), 50)
             self.jump = 10 ** 6
@@ -539,7 +585,7 @@ class Show:
         elif name == "/skip" and self.skippable and value in ("", "week", "playoffs"):
             self.press({"": "RIGHT", "week": "n", "playoffs": "p"}[value], True)
         else:
-            self.say("Try /team KC  /speed 4  /sim 5  /stats  /skip week  /skip playoffs  /quit")
+            self.say("Try /team KC  /speed 4  /sim 5  /stats  /leaders  /box  /skip week  /quit")
 
     def scene(self, draw, *args):
         if self.jump > self.week:
@@ -553,7 +599,7 @@ class Show:
 
     def run(self):
         def first():
-            self.league = League(self.seed)
+            self.league = League(self.seed, self.first_season)
         job = self.start(first)
         self.intro()
         self.wait_for(job, "Simulating the season")
@@ -629,7 +675,7 @@ class Show:
                 c.helmet(self.team, 12, 19 + bob)
                 c.big(self.team, 37, 20, accent, 2)
                 c.text(37, 16, "<  arrow keys, or type a code  >", DIM)
-                c.text(37, 17, "Enter to kick off 2025", GOLD)
+                c.text(37, 17, f"Enter to kick off {self.first_season}", GOLD)
         self.on_key, self.hints = None, ""
 
     def season(self):
@@ -650,10 +696,14 @@ class Show:
             for day in DAYS:
                 self.play_day(week, day, self.days.get((week, day), []))
         self.past.append((self.year, season_table(self.league, self.played, self.hurt)))
-        self.played = None  # this season now lives in self.past
+        # This season now lives in self.past.
+        self.last_games, self.played = self.played, None
         self.fast = max(self.fast - 1, 0)
         if not self.fast:
             self.champion_card()
+        if not self.fast:  # /sim may have been typed on the champion's screen
+            self.jump = 0
+            self.scene(self.awards)
 
     def play_day(self, week, day, events):
         self.day, self.busy = day, random.choice(self.BUSY[day])
@@ -671,6 +721,7 @@ class Show:
                 self.scene(self.red_zone, others, mine)
             for game in mine:
                 self.scene(self.field, game)
+                self.scene(self.box_card, game)
             self.apply([e for e in events if e.event_type == "GAME"])
             lines = [e for e in events if e.event_type == "GAME"] if len(games) < 4 else []
             self.busy = random.choice(self.BUSY[day])
@@ -848,7 +899,7 @@ class Show:
                 # all games finish by t=0.88, then the finals hold
                 progress = span(t, late * 0.6, 0.7 + late)
                 done = [p for p in plays if p[0] <= progress]
-                score = {side: sum(p for _, s, p in done if s == side)
+                score = {side: sum(p[2] for p in done if p[1] == side)
                          for side in ("home", "away")}
                 heat = 1 - span(progress - done[-1][0], 0, 0.09) if done else 0
                 if few:
@@ -870,8 +921,10 @@ class Show:
             won = progress >= 1 and score[side] == max(score.values())
             c.text(x + 6, y + row, f"{score[side]:>2}", GOLD if won else PAPER)
             if hot > 0.1:
-                c.text(x + 10, y + row, {3: "FG", 2: "SAFETY"}.get(done[-1][2], "TD!"),
-                       on(color) if hot > 0.5 else PAPER)
+                play = done[-1][3]
+                last = names_in(game).get(play["scorer"], "").partition(" ")[2]
+                c.text(x + 9, y + row, {3: "FG", 2: "SAFETY"}.get(
+                    done[-1][2], f"TD {last}")[:9], on(color) if hot > 0.5 else PAPER)
         c.text(x, y + 2, clock(progress), DIM if progress >= 1 else GOLD if tight else PAPER)
         if tight:
             c.text(x + 9, y + 2, "ONE SCORE", GOLD)
@@ -893,6 +946,8 @@ class Show:
         c.rect(x + 11, y + 3, 16, 3, INK)
         c.big(points, x + 19 - big_width(points) // 2, y * 2 + 6, WHITE)
         c.center(y + 7, clock(progress), GOLD, None, x, 38)
+        if heat > 0.1 and done[-1][2] >= 6:
+            c.center(y, "TD " + names_in(game)[done[-1][3]["scorer"]], WHITE, None, x, 38)
 
     # the field: 100 yards across 66 pixels, with a 7 pixel end zone each side
 
@@ -907,21 +962,26 @@ class Show:
             self.kickoff(game, t)
         other = {"home": "away", "away": "home"}
         opener = receiving = rng.choice(("home", "away"))
-        for when, side, points in plays:
-            style = {3: "kick", 2: "safety"}.get(points, rng.choice(("pass", "pass", "run")))
+        names = names_in(game)
+        for when, side, points, play in plays:
+            style = play["how"]
             offense = side if style != "safety" else other[side]
             if at < 0.5 <= when:
                 receiving = other[opener]  # the second half kickoff
             punt = offense != receiving  # the other team had the ball and stalled
             team, rival = getattr(game, offense + "_team"), getattr(game, other[offense] + "_team")
-            cast, lane = self.cast(team), rng.choice((1, -1))
+            cast, lane = self.cast(game, offense), rng.choice((1, -1))
+            hero, passer = names.get(play["scorer"], ""), names.get(play["passer"], "")
 
             touchback = not punt and style != "safety" and rng.random() < 0.2
             start = (4 if style == "safety" else 35 if touchback
                      else rng.randint(44, 58) if rng.random() < 0.15  # a big return
                      else round(rng.triangular(11, 50, 29)))
-            los = (4 if style == "safety" else 100 - rng.randint(12, 34) if style == "kick"
-                   else 100 - rng.randint(6, min(45, 92 - start)))
+            # A field goal is 17 yards longer than the distance to the goal line.
+            los = (4 if style == "safety" else min(117 - play["yards"], 99)
+                   if style == "kick" else 100 - play["yards"])
+            if start > los:
+                start, touchback = los, False
             steps = [] if style == "safety" else self.advance(rng, start, los)
             phases = 1 + len(steps)
 
@@ -948,8 +1008,9 @@ class Show:
                                  else f"{cast['QB']} looks for {who}", team)
 
             line = {"kick": f"{cast['K']} lines up from {100 - los + 17} yards",
-                    "pass": f"{cast['QB']} drops back, looking for {cast['WR']}",
-                    "run": f"Handoff to {cast['RB']}",
+                    "pass": f"{passer} drops back, looking for {hero}",
+                    "run": f"{hero} takes it himself" if hero == cast["QB"]
+                           else f"Handoff to {hero}",
                     "safety": f"{cast['QB']} is trapped in the end zone"}[style]
             for t in self.frames(2.1 * pace):
                 self.draw_field(game, score, when)
@@ -959,9 +1020,11 @@ class Show:
             receiving = other[side] if style != "safety" else side  # free kick
             word = {"kick": "FIELD GOAL!", "safety": "SAFETY!"}.get(style, "TOUCHDOWN!")
             detail = {"kick": f"{cast['K']}, {100 - los + 17} yards",
-                      "pass": f"{cast['QB']} to {cast['WR']}, {100 - los} yards",
-                      "run": f"{cast['RB']}, {100 - los} yard run",
+                      "pass": f"{passer} to {hero}, {100 - los} yards",
+                      "run": f"{hero}, {100 - los} yard run",
                       "safety": "Two points for the defense"}[style]
+            if points >= 6:
+                detail += {8: ", two-point try is good", 7: "", 6: ", no extra point"}[points]
             team = getattr(game, side + "_team")
             for t in self.frames(1.15 * pace):
                 self.draw_field(game, score, when, cheer=side)
@@ -986,12 +1049,12 @@ class Show:
         return [(a, b - a, "pass" if b - a > 12 or rng.random() < 0.4 else "run")
                 for a, b in zip(marks, marks[1:]) if b > a]
 
-    def cast(self, team):
-        """The best healthy player at each spot, for the made-up plays."""
-        healthy = sorted((p for p in self.league.state.teams[team].roster
-                          if p.player_id not in self.out), key=lambda p: -p.impact_rating)
-        return {spot: next((short(p) for p in healthy if p.group == spot), f"the {spot}")
-                for spot in ("QB", "RB", "WR", "K")}
+    @staticmethod
+    def cast(game, side):
+        """Who did most at each spot that day, for the plays between scores."""
+        lines, names = game.box[side]["players"], names_in(game)
+        return {spot: names[max(lines, key=lambda i: lines[i][stat])] for spot, stat in (
+            ("QB", "attempts"), ("RB", "carries"), ("WR", "targets"), ("K", "fg_att"))}
 
     def kickoff(self, game, t):
         c, slide = self.c, ease(span(t, 0, 0.3))
@@ -1356,12 +1419,16 @@ class Show:
         stars = sorted((self.league.players[e.payload["player_id"]] for e in moves
                         if e.event_type == "RETIREMENT"), key=lambda p: -p.impact_rating)[:3]
         year = self.league.state.season
+        hired = [{"COACH": "head coach", "GM": "GM"}[e.event_type] for e in mine
+                 if e.event_type in ("COACH", "GM")]
         for t in self.frames(6):
             c, (main, _) = self.c, TEAMS[self.team]
             c.rect(0, 0, W, 5, mix(main, INK, 0.3))
             c.big("OFFSEASON", 2, 2, WHITE, 1, INK)
             c.text(50, 1, f"{self.team} get ready for {year}", WHITE)
             c.text(50, 2, f"{len(set(ids['re_sign']))} players re-signed", PAPER)
+            if hired:
+                c.text(50, 3, f"New {' and '.join(hired)}", GOLD)
             shown = int(span(t, 0.05, 0.7) * 44)
             for i, (title, people, color) in enumerate(columns):
                 x = 1 + i * 20
@@ -1373,6 +1440,121 @@ class Show:
                     c.text(x, 16, f"+ {len(people) - 9} more", DIM)
             if stars and t > 0.7:
                 c.text(1, 18, "Also retiring: " + ", ".join(full(p) for p in stars), GOLD)
+
+    # player statistics
+
+    def box_card(self, game):
+        self.busy = "Filling in the scorebook"
+        for _ in self.frames(4.5):
+            self.draw_box(game)
+
+    def draw_box(self, game):
+        c, names = self.c, names_in(game)
+        rows = (("PASSING", "attempts", 1, lambda p: f"{p['completions']}/{p['attempts']}  "
+                 f"{p['pass_yards']}  {p['pass_td']} TD  {p['interceptions']} INT"),
+                ("RUSHING", "rush_yards", 3, lambda p: f"{p['carries']} car  "
+                 f"{p['rush_yards']}  {p['rush_td']} TD"),
+                ("RECEIVING", "rec_yards", 4, lambda p: f"{p['receptions']}/{p['targets']}  "
+                 f"{p['rec_yards']}  {p['rec_td']} TD"),
+                ("KICKING", "fg_att", 1, lambda p: f"FG {p['fg_made']}/{p['fg_att']}  "
+                 f"XP {p['xp_made']}/{p['xp_att']}"))
+        for side, x in (("away", 0), ("home", 40)):
+            team, box = getattr(game, side + "_team"), game.box[side]
+            main = TEAMS[team][0]
+            c.rect(x, 0, 40, 3, main)
+            digits, home = str(getattr(game, side + "_score")), side == "home"
+            c.big(team, x + (7 if home else 2), 0, on(main))
+            c.big(digits, x + (38 if home else 33) - big_width(digits), 0, on(main))
+            y = 3
+            for title, stat, count, text in rows:
+                c.text(x + 2, y, title, DIM)
+                y += 1
+                best = sorted(box["players"].items(), key=lambda i: -i[1][stat])
+                for player_id, line in best[:count]:
+                    if line[stat]:
+                        c.text(x + 2, y, names[player_id][:35 - len(text(line))], WHITE if line[
+                            "rush_td"] + line["rec_td"] else PAPER)
+                        c.text(x + 38 - len(text(line)), y, text(line), PAPER)
+                    y += 1
+        title = ROUNDS.get(game.week) if game.is_playoff else f"WEEK {game.week}"
+        c.text(37, 1, "FINAL", GOLD, INK)
+        c.center(2, f" {title} ", GOLD, INK)
+        scores = [p for p in game.box["scoring"] if p["kind"] == "TD"]
+        text = "TD: " + ", ".join(names[p["scorer"]].partition(" ")[2] + f" {p['yards']}"
+                                  for p in scores) if scores else "No touchdowns"
+        c.text(2, 17, text[:76] + "…" * (len(text) > 76), GOLD)
+
+    def awards(self):
+        """The season's MVP and leaders, once the parade is over."""
+        self.busy = "Counting the votes"
+        view = self.leaders_view()
+        for _ in self.frames(8):
+            self.draw_leaders(*view)
+
+    def leaders_view(self):
+        """(year, totals, team records) of the season on screen, up to today."""
+        from src.sim.stat_allocator import SeasonStats
+        games = self.last_games if self.played is None else self.played
+        stats = SeasonStats()
+        for game in games:
+            if not game.is_playoff:
+                stats.add(game.box)
+        return getattr(self, "year", self.first_season), stats, {
+            team: record[:3] for team, record in getattr(self, "record", {}).items()}
+
+    BOARDS = (("PASSING YARDS", "pass_yards"), ("RUSHING YARDS", "rush_yards"),
+              ("RECEIVING YARDS", "rec_yards"), ("PASSING TDS", "pass_td"),
+              ("RUSHING TDS", "rush_td"), ("RECEIVING TDS", "rec_td"))
+
+    def draw_leaders(self, year, stats, records):
+        c = self.c
+        c.rect(0, 0, W, 1, GOLD)
+        c.text(1, 0, f"{year} STAT LEADERS", INK)
+        c.text(56, 0, "regular season totals", INK)
+        if not stats.lines:
+            c.text(1, 2, "The first game is still to come.", DIM)
+            return
+
+        def row(x, y, line, value, width):
+            c.rect(x, y, 5, 1, TEAMS[line["team"]][0])
+            c.text(x + 1, y, line["team"], on(TEAMS[line["team"]][0]))
+            c.text(x + 6, y, initial(made_up(line["name"], line["player_id"]))[
+                :width - 7 - len(value)], PAPER)
+            c.text(x + width - len(value), y, value, WHITE)
+        for i, (title, stat) in enumerate(self.BOARDS):
+            x, y = 1 + i % 3 * 27, 2 + i // 3 * 6
+            c.text(x, y, title, GOLD)
+            for n, line in enumerate(stats.leaders(stat, 4), 1):
+                row(x, y + n, line, f"{line[stat]:,}", 24)
+        c.text(1, 14, "MVP RACE", GOLD)
+        for n, line in enumerate(stats.mvp_race(records, 3), 1):
+            row(1, 14 + n, line, "", 24)
+            c.text(26, 14 + n, record(*records[line["team"]]), DIM)
+            c.text(34, 14 + n, stat_line(line, 45), PAPER)
+        best = stats.opoy()
+        c.text(1, 18, "OPOY", GOLD)
+        row(6, 18, best, "", 26)
+        c.text(34, 18, stat_line(best, 45), PAPER)
+
+    def leaders_screen(self):
+        view = self.leaders_view()
+        self.busy = "Updating the record book"
+        self.overlay(lambda: self.draw_leaders(*view), lambda key: None, "")
+
+    def box_screen(self):
+        """Box scores of the followed team, latest first shown."""
+        games = [g for g in (self.last_games if self.played is None else self.played)
+                 if self.team in (g.home_team, g.away_team)]
+        if not games:
+            self.say(f"{self.team} have not played yet")
+            return
+        at = [len(games) - 1]
+
+        def on_key(key):
+            if key in ("LEFT", "RIGHT"):
+                at[0] = min(max(at[0] + (1 if key == "RIGHT" else -1), 0), len(games) - 1)
+        self.busy = "Reading the box score"
+        self.overlay(lambda: self.draw_box(games[at[0]]), on_key, "←/→ other games")
 
     # stats screens, open at any time and never ahead of the show
 
@@ -1480,7 +1662,8 @@ class Show:
             c.big(code, 2, 0, on(main))
             place = f"{ordinal(row['place'])} in division" if row["games"] else "no games yet"
             c.text(17, 0, f"{seasons[-1][0]}  {record(row['w'], row['l'], row['t'])}, {place}", on(main))
-            c.text(17, 1, f"Coach {self.league.state.teams[code].head_coach}", on(main))
+            coach = self.league.state.teams[code].head_coach
+            c.text(17, 1, f"Coach {made_up(coach, coach)}"[:29], on(main))
             for i, name in enumerate(("This season", "Season by season")):
                 here = view["tab"] == i
                 c.text(47 + i * 14, 1, f" {name} ", INK if here else on(main), GOLD if here else None)
@@ -1568,16 +1751,16 @@ class Show:
         c.text(72, 17, f"{titles} title{'s' * (titles != 1)}", GOLD if titles else DIM)
 
 
-def main():
-    seed = int(sys.argv[1]) if len(sys.argv) > 1 else random.randrange(10_000)
+def main(seed=None, season=FIRST_SEASON):
+    seed = random.randrange(10_000) if seed is None else seed
     terminal = Terminal()
     try:
-        Show(terminal, seed).run()
+        Show(terminal, seed, season).run()
     except (Quit, KeyboardInterrupt):
         pass
     finally:
         terminal.close()
-    print(f"League seed {seed}. Pass it again to replay the same seasons.")
+    print(f"League seed {seed}. Pass --seed {seed} to replay the same seasons.")
 
 
 if __name__ == "__main__":
