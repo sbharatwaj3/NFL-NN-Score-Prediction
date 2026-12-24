@@ -103,6 +103,21 @@ Injuries were fitted on 2016–2023 only; 2024–2025 was scored once, 200 simul
 3. **Backtest (simulated / actual):** 2024 PPG 22.5 / 22.9, margin 11.7 / 11.2, win-total SD 3.0 / 3.6; 2025 PPG 22.6 / 23.0, margin 11.7 / 11.2, SD 3.0 / 3.4. Over 64 team-seasons, 53% fell inside the 50% range and 84% inside the 90% range (a perfect simulator would score about 61% and 93%, as wins are whole numbers). Win MAE 2.72 (always 8.5: 3.00), r 0.39, playoff Brier 0.225 (constant: 0.246).
 4. **Known limits:** extreme seasons happen more often than simulated; multi-year runs start every later season with nobody on reserve.
 
+### Phase 4B: Multi-Year Rollouts & 10-Year Stress Test (`phase4b-monte-carlo-rollouts`)
+
+`src/sim/monte_carlo.py` runs seeded rollouts in parallel; the worker count never changes a result. Every rollout starts from the real end of 2025 and simulates 2026 as an unreported bridge. With the Phase 3.5 model it passed the 10-year check, but it showed that **roster talent had no effect**: a team's best or weakest healthy roster gave the same prediction. Phase 4C fixes that and replaces its forecasts.
+
+### Phase 4C: Player Quality, Impact Buckets & Retrained Model (`phase4c-roster-quality`)
+
+1. **Player values** (`src/data/player_value.py`): every player rated per game from play-by-play, on one scale. Offensive linemen can only be given their line's results.
+2. **Impact buckets** (`src/data/player_outlook.py`): the chance of a very negative, negative, neutral, positive or very positive season, from impact rating, form, age, contract, team changes and missed games. Fitted on 2015-2022 careers; on 2023, unseen, expected and actual values correlate 0.2-0.75 by position. Missed games did not change how well players perform afterwards.
+3. **Simulator** (`src/sim/development.py`): each player draws a bucket every season, and again when traded mid-season. About 40 offseason trades a year were added.
+4. **Model:** retrained with quarterback, skill, line, front and secondary value. Chosen on 2023, scored once on 2024-2025: winners 70.0% (Phase 3.5 67.8%, Vegas 68.2%), combined error 20.10 (20.20, 19.78). Neither gap is large enough to rule out luck.
+5. **What factors are worth** (`src/sim/impact_check.py`, wins, good against bad version): other starters a bucket up or down 3.7, quarterback's year 1.7, prime against aging starters 1.1, six injured starters 1.0, two stars traded 0.9, coach 0.9, quarterback out 0.9, owner 0.6, GM 0.4, three rookies 0.4 a season. In a single simulated season players explain 12-16% of the variance in wins, owner and GM tiers 3-5%.
+6. **Backtest 2024-2025** (200 runs each; Phase 4A in brackets): win correlation 0.48 (0.39), win MAE 2.68 (2.72), playoff Brier 0.213 (0.225).
+7. **10-year check:** passed. PPG 22.9 in years 1 and 10, win-total SD 2.8.
+8. **Known limits:** win totals are a little too even (SD 2.8, real 3.4-3.6 in 2024-2025); rosters run nearly a year older than real ones; and averages over 1,000 runs still follow the fixed owner, GM and coach inputs by 2029 (87% of the spread), because nobody can know now who will be good then.
+
 ### Phase 5 (Joint Deliverable): Retro Bowl-Style Terminal Animation
 
 **Goal:** Build an interactive, retro-styled terminal UI (using Python `rich` or `textual`) that consumes the simulator's structured `SimEvent` log in real time.

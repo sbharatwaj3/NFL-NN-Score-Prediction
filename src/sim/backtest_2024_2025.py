@@ -27,6 +27,7 @@ import pandas as pd
 
 from src.data.constants import TEAM_MAP
 from src.sim import seeder
+from src.sim.development import PlayerDevelopment
 from src.sim.engine import SeasonSimulator
 from src.sim.event_engine import PARAMS_PATH, EmpiricalEventEngine
 from src.sim.models import DIVISIONS
@@ -89,7 +90,8 @@ def _simulate(job) -> dict:
     league = copy.deepcopy(_opening_league(season))
     sim = SeasonSimulator(
         league, np.random.default_rng([base_seed, season, run]),
-        events=EmpiricalEventEngine(params), predictor=GRUScorePredictor(league=league))
+        events=EmpiricalEventEngine(params), predictor=GRUScorePredictor(
+            league=league, fast=True), development=PlayerDevelopment.from_file())
     games = sim.simulate_season().games
     rows = [[(g.home_team, g.away_team, g.home_score, g.away_score)
              for g in games if g.is_playoff == playoff] for playoff in (False, True)]

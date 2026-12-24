@@ -40,21 +40,29 @@ class SeasonResult:
 
 
 class SeasonSimulator:
-    def __init__(self, league: LeagueState, rng, events=None, predictor=None):
-        """``rng`` is a ``np.random.Generator``; it is the only randomness."""
+    def __init__(self, league: LeagueState, rng, events=None, predictor=None,
+                 development=None):
+        """``rng`` is a ``np.random.Generator``; it is the only randomness.
+
+        ``development`` is a ``PlayerDevelopment``. Without one, players keep the
+        value they came with.
+        """
         self.league = league
         self.rng = rng
         self.events = StubEventEngine() if events is None else events
         if not isinstance(self.events, EventEngine):
             raise TypeError("events must be an EventEngine")
         self.predictor = predictor or BaselineScorePredictor()
+        self.development = development
+        self._drawn = None  # the season the players' buckets were drawn for
         self._role_shares = self._depth_profile()
 
     def _depth_profile(self):
         """group -> mean impact of the 1st, 2nd, ... player on a depth chart."""
         profile = {}
         for group in ROSTER_MINIMUMS:
-            charts = [self._depth_chart(t, group) for t in self._teams()]
+            charts = [sorted((p for p in t.roster if p.group == group),
+                             key=lambda p: -p.impact_rating) for t in self._teams()]
             profile[group] = []
             for rank in range(max(map(len, charts))):
                 values = [c[rank].impact_rating for c in charts if rank < len(c)]
@@ -64,7 +72,7 @@ class SeasonSimulator:
     @staticmethod
     def _depth_chart(team, group):
         return sorted((p for p in team.roster if p.group == group),
-                      key=lambda p: (-p.impact_rating, p.player_id))
+                      key=lambda p: (-p.appeal, p.player_id))
 
     def _log(self, events):
         self.league.event_log.extend(events)
@@ -90,6 +98,7 @@ class SeasonSimulator:
         if any(g.home_score is not None for g in league.schedule):
             raise RuntimeError("season already played: call run_offseason() first")
         set_strength_reference(league)
+        self._draw_buckets()
         regular = list(league.schedule)
         calendar_week = max(g.calendar_week for g in regular)
         for week in range(1, calendar_week + 1):
@@ -121,6 +130,20 @@ class SeasonSimulator:
         return SeasonResult(league.season, champion, standings,
                             list(league.schedule))
 
+    def _draw_buckets(self):
+        if self.development and self._drawn != self.league.season:
+            self.development.start_season(self.league, self.rng)
+            self._drawn = self.league.season
+
+    def _trade(self, events):
+        """Log trades; the players start over with their new teams."""
+        self._log(events)
+        if self.development and self._drawn == self.league.season:
+            moved = {i for e in events for i in e.payload.get("player_ids", ())}
+            self.development.after_trade(
+                [p for t in self._teams() for p in t.roster if p.player_id in moved],
+                self.rng)
+
     def run_week(self, calendar_week: int, games: list, playoffs=False):
         """Monday to Sunday, playing whichever of ``games`` fall in this week."""
         league, rng = self.league, self.rng
@@ -135,7 +158,7 @@ class SeasonSimulator:
                 self._log(self.events.roll_retirements(league, False, rng))
                 self._fill_rosters()
                 if calendar_week <= TRADE_DEADLINE_WEEK and not playoffs:
-                    self._log(self.events.roll_trades(league, calendar_week, rng))
+                    self._trade(self.events.roll_trades(league, calendar_week, rng))
             elif day == "Wed":
                 self._practice(sorted(set(league.teams) - playing))
             elif day == "Thu":
@@ -314,7 +337,7 @@ class SeasonSimulator:
         pool = [p for p in self.league.free_agents
                 if p.available and (group is None or p.group == group)]
         if pool:
-            player = max(pool, key=lambda p: p.impact_rating)
+            player = max(pool, key=lambda p: p.appeal)
         else:
             player = self.league.new_player(
                 group or "DB", REPLACEMENT_IMPACT, REPLACEMENT_AGE)
@@ -335,7 +358,7 @@ class SeasonSimulator:
         if not spare:
             return False
         self._log([self.league.release(
-            team.team, min(spare, key=lambda p: p.impact_rating))])
+            team.team, min(spare, key=lambda p: p.appeal))])
         return True
 
     def _fill_rosters(self, kind="depth"):
@@ -358,9 +381,12 @@ class SeasonSimulator:
     def run_offseason(self):
         league, rng = self.league, self.rng
         league.week, league.day, league.activity = 0, "Mon", "practice"
+        if self.development:
+            self.development.end_season(league)
         self._age_players()
         self._log(self.events.roll_retirements(league, True, rng))
         self._re_sign()
+        self._offseason_trades()
         self._free_agency()
         self._log(self.events.run_rookie_draft(league, rng))
         self._finalize_rosters()
@@ -368,6 +394,14 @@ class SeasonSimulator:
         league.season += 1
         set_strength_reference(league)
         league.schedule = self._schedule(league.season)
+
+    def _offseason_trades(self):
+        events = self.events.roll_offseason_trades(self.league, self.rng)
+        self._log(events)
+        moved = {i for e in events for i in e.payload.get("player_ids", ())}
+        for team in self._teams():
+            for player in team.roster:
+                player.traded = player.player_id in moved
 
     def _schedule(self, season):
         return load_real_schedule(season) or generate_schedule(season, self.rng)
@@ -415,7 +449,7 @@ class SeasonSimulator:
         self._assign_roles()
         self.league.free_agents = sorted(
             self.league.free_agents,
-            key=lambda p: (-p.impact_rating, p.player_id))[:FREE_AGENT_POOL]
+            key=lambda p: (-p.appeal, p.player_id))[:FREE_AGENT_POOL]
 
     def _assign_roles(self):
         """Whoever tops the depth chart gets a starter's share of the snaps."""

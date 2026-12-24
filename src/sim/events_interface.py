@@ -69,6 +69,15 @@ class EventEngine(ABC):
         Returns: one TRADE event per trade.
         """
 
+    def roll_offseason_trades(self, league: LeagueState,
+                              rng: np.random.Generator) -> list[SimEvent]:
+        """Trades between seasons, after re-signings and before free agency.
+
+        Optional, with the same rules as ``roll_trades``. The records are still
+        those of the season just played.
+        """
+        return []
+
     @abstractmethod
     def roll_retirements(self, league: LeagueState, is_offseason: bool,
                          rng: np.random.Generator) -> list[SimEvent]:

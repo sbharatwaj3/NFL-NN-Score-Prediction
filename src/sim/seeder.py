@@ -1,7 +1,9 @@
-"""Build the preseason ``LeagueState`` for a real season from Phase 1 data.
+"""Build a ``LeagueState`` from Phase 1 data, before or after a real season.
 
-Only information available before that season's Week 1 is used: snap counts and
-efficiency from earlier seasons, Week 1 rosters, coaches and contracts.
+``seed_league`` gives the league as it stood before Week 1, from snap counts and
+efficiency of earlier seasons, Week 1 rosters, coaches and contracts.
+``seed_finished_season`` gives it as it stood after a season's last game, ready
+for ``SeasonSimulator.run_offseason``, to forecast seasons with no data yet.
 """
 
 import re
@@ -19,6 +21,12 @@ from src.sim.models import (DIVISIONS, POSITION_GROUPS, ROSTER_MINIMUMS,
                             ROSTER_SIZE, LeagueState, Player, Team,
                             starter_value)
 from src.sim.schedule import load_real_schedule
+
+def attach_careers(*args, **kwargs):
+    # Here because development.py builds on modules that import this one.
+    from src.sim.development import attach_careers as attach
+    attach(*args, **kwargs)
+
 
 ROOT = Path(__file__).resolve().parents[2]
 RAW = ROOT / "data" / "raw"
@@ -111,8 +119,11 @@ def _contract_years(season):
     return by_id.to_dict(), dict(zip(once["player"].map(_name_key), once["left"]))
 
 
-def _candidates(season):
-    """Week 1 roster rows (active, inactive or reserve), one per player."""
+def _candidates(season, week="min"):
+    """Roster rows (active, inactive or reserve), one per player.
+
+    ``week`` is "min" for Week 1 or "max" for the last regular-season week.
+    """
     rosters = _read(RAW / "rosters_weekly.parquet", (
         "season", "team", "position", "status", "full_name", "birth_date",
         "gsis_id", "pfr_id", "week", "game_type", "years_exp"))
@@ -122,7 +133,7 @@ def _candidates(season):
 
     rows = rosters[(rosters["season"] == season) & (rosters["game_type"] == "REG")]
     rows = rows.assign(team=rows["team"].replace(TEAM_MAP))
-    rows = rows[rows["week"] == rows.groupby("team")["week"].transform("min")]
+    rows = rows[rows["week"] == rows.groupby("team")["week"].transform(week)]
     order = {"ACT": 0, "INA": 1, "RES": 2}
     rows = rows[rows["status"].isin(order)]
     rows = rows.sort_values(
@@ -134,10 +145,15 @@ def _candidates(season):
     return rows.assign(player_id=keys).drop_duplicates("player_id")
 
 
-def _build_players(season):
-    """[(team, Player)] for every Week 1 candidate."""
-    rows = _candidates(season)
-    snaps = snap_impact(_snap_table(season), season)
+def _build_players(season, finished=False):
+    """[(team, Player)] for every Week 1 candidate.
+
+    ``finished``: the season's last rosters, rated on that season's own snaps.
+    Ages and contracts are still the season's; the offseason moves them on.
+    """
+    rows = _candidates(season, "max" if finished else "min")
+    rated = season + finished
+    snaps = snap_impact(_snap_table(rated), rated)
     by_pfr = snaps["impact"].to_dict()
     name_keys = [(_name_key(p), _group(pos))
                  for p, pos in zip(snaps["player"], snaps["position"])]
@@ -281,9 +297,66 @@ def seed_league(season: int, org_path=ARCHETYPES, h2h=True) -> LeagueState:
     if season not in SEASONS:
         raise ValueError(f"can only seed {SEASONS[0]}-{SEASONS[-1]}, not {season}")
 
+    preseason = _preseason_stats(season)
+    league = _assemble(season, _build_players(season), org_path, h2h_before=season)
+    for code, team in league.teams.items():
+        team.rolling_stats = dict(preseason[code])
+        team.preseason_stats = dict(preseason[code])
+    if not h2h:
+        league.h2h = {}
+    league.stat_model = _stat_model(season)
+    attach_careers(league, season)
+    league.schedule = load_real_schedule(season, RAW / "schedules.parquet")
+    return league
+
+
+def seed_finished_season(season: int, org_path=ARCHETYPES) -> LeagueState:
+    """The league the day after ``season`` ended, before any offseason move.
+
+    Records, points and rolling stats are the season's real ones. Playing on
+    needs ``SeasonSimulator.run_offseason`` first.
+    """
+    if season not in SEASONS:
+        raise ValueError(f"can only seed {SEASONS[0]}-{SEASONS[-1]}, not {season}")
+    schedules = _read(RAW / "schedules.parquet")
+    played = schedules[schedules["season"] == season]
+    if played["home_score"].isna().any() or not (played["game_type"] == "SB").any():
+        raise ValueError(f"season {season} is not finished in {RAW}")
+    league = _assemble(season, _build_players(season, finished=True), org_path,
+                       h2h_before=season + 1, last_coach=True)
+    games = ce.completed_games(played)
+    for row in games[games["game_type"] == "REG"].itertuples(index=False):
+        for team, scored, allowed in (
+                (league.teams[row.home_team], int(row.home_score), int(row.away_score)),
+                (league.teams[row.away_team], int(row.away_score), int(row.home_score))):
+            team.points_for += scored
+            team.points_against += allowed
+            team.wins += scored > allowed
+            team.losses += scored < allowed
+            team.ties += scored == allowed
+
+    pbp = _read(RAW / "pbp.parquet", tuple(ce.PBP_COLUMNS))
+    stats = ce.team_game_stats(pbp[pbp["game_id"].isin(games["game_id"])], games)
+    for code, rows in stats.sort_values(["week", "gameday"]).groupby("team"):
+        team = league.teams[code]
+        values = rows[ce.GAME_STATS].rename(columns=ce.FEATURE_NAMES)
+        team.rolling_stats = {"games_played": len(rows), **values.mean().to_dict()}
+        for span in ce.EWMA_SPANS:
+            ending = values.ewm(span=span).mean().iloc[-1]
+            team.rolling_stats.update({f"{k}_ewm{span}": v for k, v in ending.items()})
+        team.preseason_stats = dict(team.rolling_stats)
+        # The offseason turns these into next year's preseason figures.
+        team.stat_state = {"games": len(rows), **values.sum().to_dict()}
+    league.stat_model = _stat_model(season + 1)
+    attach_careers(league, season, finished=True)
+    return league
+
+
+def _assemble(season, players, org_path, h2h_before, last_coach=False) -> LeagueState:
+    """Rosters, coaches, tiers and climate; no statistics and no schedule."""
     schedules = _read(RAW / "schedules.parquet")
     openers = schedules[schedules["season"] == season].sort_values(
-        ["week", "gameday"])
+        ["week", "gameday"], ascending=not last_coach)
     coaches = {}
     for row in openers.itertuples(index=False):
         for team, coach in ((row.home_team, row.home_coach),
@@ -291,11 +364,10 @@ def seed_league(season: int, org_path=ARCHETYPES, h2h=True) -> LeagueState:
             coaches.setdefault(TEAM_MAP.get(team, team), coach)
 
     org = _org(season, org_path)
-    preseason = _preseason_stats(season)
-    climate = _climate(season)
+    climate = _climate(h2h_before)
     league = LeagueState(season=season, teams={})
     rosters = {team: [] for team in DIVISIONS}
-    for team, player in _build_players(season):
+    for team, player in players:
         rosters[team].append(player)
 
     unsigned = []
@@ -308,8 +380,6 @@ def seed_league(season: int, org_path=ARCHETYPES, h2h=True) -> LeagueState:
             team=code, conference=conference, division=division,
             roster=_fill(league, keep), head_coach=coaches.get(code, "Unknown"),
             gm_tier=gm_tier, owner_tier=owner_tier,
-            rolling_stats=dict(preseason[code]),
-            preseason_stats=dict(preseason[code]),
             is_dome=is_dome, climate=months)
 
     unsigned.sort(key=lambda p: (-p.impact_rating, p.player_id))
@@ -319,10 +389,7 @@ def seed_league(season: int, org_path=ARCHETYPES, h2h=True) -> LeagueState:
         league.free_agents.append(player)
 
     set_strength_reference(league)
-    if h2h:
-        league.h2h = _h2h(schedules, season)
-    league.stat_model = _stat_model(season)
-    league.schedule = load_real_schedule(season, RAW / "schedules.parquet")
+    league.h2h = _h2h(schedules, h2h_before)
     return league
 
 

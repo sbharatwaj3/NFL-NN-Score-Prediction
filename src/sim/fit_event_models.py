@@ -344,6 +344,9 @@ def fit_trades(tables, info, loads, archetypes, through) -> dict:
     per_trade = live.assign(sim_week=sim_week).drop_duplicates("trade_id")
     recent = per_trade[per_trade["season"] > through - RECENT_SEASONS]
     seasons = recent["season"].nunique() or 1
+    between = players[(players["upcoming"] == 0)
+                      & players["season"].between(through - RECENT_SEASONS + 1, through)]
+    between = between.drop_duplicates("trade_id")
     share = per_trade["sim_week"].value_counts(normalize=True).reindex(
         range(1, TRADE_WEEKS + 1), fill_value=0)
 
@@ -401,6 +404,7 @@ def fit_trades(tables, info, loads, archetypes, through) -> dict:
 
     return {
         "per_season": len(recent) / seasons,
+        "per_offseason": len(between) / between["season"].nunique(),
         "week_share": share.tolist(),
         "seller_multiplier": _relative_risk(
             [s for s in sellers if s is not None], base),

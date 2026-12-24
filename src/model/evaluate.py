@@ -39,7 +39,8 @@ from src.model.train import CHECKPOINT
 REPORT = PROCESSED / "v2_eval_report.json"
 BENCHMARKS = Path(__file__).resolve().parents[2] / "data" / "benchmarks"
 V1_DATA = BENCHMARKS / "v1_master_data.csv"
-PHASE3_PREDICTIONS = BENCHMARKS / "phase3_test_predictions.csv"
+EARLIER = {name: BENCHMARKS / f"{name}_test_predictions.csv"
+           for name in ("phase3_5", "phase3")}  # frozen predictions, newest first
 V1_THRESHOLD = 10  # an averaged error strictly below this earns V1's point
 V1_SEASON, V1_WEEK = 2025, 11
 V1_COLUMNS = ["week", "matchup", "pred_away", "pred_home", "actual_away",
@@ -239,11 +240,12 @@ def build_report(checkpoint_path=CHECKPOINT) -> dict:
     schedules = pd.read_parquet(RAW_DIR / "schedules.parquet")
     train_mean_score = train_loader.dataset.tensors["y_score_raw"].mean(0).numpy()
     train_mean_box = train_loader.dataset.tensors["y_box_raw"].mean(0).numpy()
-    phase3 = pd.read_csv(PHASE3_PREDICTIONS).set_index("game_id").loc[meta["game_id"]]
-    phase3_score = phase3[SCORE_TARGETS].to_numpy()
+    earlier = {name: pd.read_csv(path).set_index("game_id").loc[meta["game_id"]]
+               for name, path in EARLIER.items()}
+    before = {name: table[SCORE_TARGETS].to_numpy() for name, table in earlier.items()}
     guesses = {
-        "v2_phase3_5": pred_score,
-        "v2_phase3": phase3_score,
+        "v2_phase4c": pred_score,
+        **{f"v2_{name}": scores for name, scores in before.items()},
         "vegas_closing_line": vegas_scores(meta["game_id"], schedules),
         "constant_train_mean": np.tile(train_mean_score, (len(actual_score), 1)),
     }
@@ -253,9 +255,10 @@ def build_report(checkpoint_path=CHECKPOINT) -> dict:
                 for name, values in guesses.items()}
 
     box = box_metrics(pred_box, actual_box, train_mean_box)
-    for stat, old in box_metrics(
-            phase3[BOX_TARGETS].to_numpy(), actual_box, train_mean_box).items():
-        box[stat]["phase3_mae"] = old["mae"]
+    for name, table in earlier.items():
+        for stat, old in box_metrics(
+                table[BOX_TARGETS].to_numpy(), actual_box, train_mean_box).items():
+            box[stat][f"{name}_mae"] = old["mae"]
     seasons = np.array(meta["season"])
     return {
         "checkpoint": {"hyperparameters": checkpoint["hyperparameters"],
@@ -263,8 +266,8 @@ def build_report(checkpoint_path=CHECKPOINT) -> dict:
                        "best_val": checkpoint["best_val"]},
         "test": compare(np.ones(len(seasons), bool)),
         "by_season": {str(s): compare(seasons == s) for s in sorted(set(seasons))},
-        "improvement_on_phase3": paired_difference(
-            pred_score, phase3_score, actual_score),
+        "improvement_on": {name: paired_difference(pred_score, scores, actual_score)
+                           for name, scores in before.items()},
         "v1_week_11": v1_comparison(meta, guesses, actual_score),
         "v1_weeks_11_to_13": v1_comparison(
             meta, guesses, actual_score, weeks=(11, 12, 13)),
@@ -278,7 +281,8 @@ def build_report(checkpoint_path=CHECKPOINT) -> dict:
     }
 
 
-LABELS = {"v2_phase3_5": "V2 Phase 3.5", "v2_phase3": "V2 Phase 3",
+LABELS = {"v2_phase4c": "V2 Phase 4C", "v2_phase3_5": "V2 Phase 3.5",
+          "v2_phase3": "V2 Phase 3",
           "vegas_closing_line": "Vegas close",
           "constant_train_mean": "Constant guess", "espn_average": "ESPN average"}
 
@@ -312,14 +316,14 @@ def _v1_table(title, comparison):
 
 
 def print_report(report):
-    games = report["test"]["v2_phase3_5"]["games"]
+    games = report["test"]["v2_phase4c"]["games"]
     _comparison(f"V2 BENCHMARK SUMMARY - test 2024-2025 ({games} games)",
                 report["test"])
     for season, metrics in report["by_season"].items():
-        _comparison(f"Season {season} ({metrics['v2_phase3_5']['games']} games)", metrics)
-    gain = report["improvement_on_phase3"]
-    print(f"\nCombined error, Phase 3 minus Phase 3.5: {gain['improvement']:.2f} "
-          f"(95% interval {gain['low']:.2f} to {gain['high']:.2f})")
+        _comparison(f"Season {season} ({metrics['v2_phase4c']['games']} games)", metrics)
+    for name, gain in report["improvement_on"].items():
+        print(f"\nCombined error, {name} minus this model: {gain['improvement']:.2f} "
+              f"(95% interval {gain['low']:.2f} to {gain['high']:.2f})")
 
     print("\nV1 formula: mean of (|margin error| + |total error|) / 2")
     _v1_table("V1's Week 11, 2025 slate", report["v1_week_11"])
@@ -337,7 +341,7 @@ def print_report(report):
 
     print("\nBox score MAE per team (test)")
     for stat, values in report["box_score"].items():
-        print(f"  {stat:12s}{values['mae']:8.2f}   Phase 3 {values['phase3_mae']:.2f}"
+        print(f"  {stat:12s}{values['mae']:8.2f}   Phase 3.5 {values['phase3_5_mae']:.2f}"
               f"   constant guess {values['constant_guess_mae']:.2f}")
     print("\nScore minus 7 x (pass TD + rush TD), per team")
     for name, values in report["score_td_consistency"].items():

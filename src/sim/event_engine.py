@@ -8,6 +8,8 @@ to create the parameter file.
 """
 
 import json
+from bisect import bisect_left
+from functools import lru_cache
 from pathlib import Path
 
 import numpy as np
@@ -26,6 +28,7 @@ TRADE_WEEKS = 8
 SEASON_TUESDAYS = 23  # regular season plus playoffs, for in-season retirements
 
 
+@lru_cache(maxsize=None)
 def rate_bucket(position: str) -> str:
     """Parameter bucket for a player.
 
@@ -47,6 +50,8 @@ def _choose(rng, weights) -> int:
 class EmpiricalEventEngine(EventEngine):
     def __init__(self, params: dict):
         self.params = params
+        self._retirement_chances = {}
+        self._injury_chances = {}  # the same few thousand cases come up all season
 
     @classmethod
     def from_file(cls, path=PARAMS_PATH):
@@ -62,6 +67,14 @@ class EmpiricalEventEngine(EventEngine):
 
         ``starter`` matters for quarterbacks only: backups hardly ever play.
         """
+        key = player.position, player.impact_rating, player.age, in_game, starter
+        chance = self._injury_chances.get(key)
+        if chance is None:
+            chance = self._injury_chances[key] = self._injury_chance(
+                player, in_game, starter)
+        return chance
+
+    def _injury_chance(self, player, in_game, starter) -> float:
         model = self.params["injuries"]
         fraction = model["practice_fraction"]
         # The fitted rate is for a whole week: one game plus the practices.
@@ -120,7 +133,15 @@ class EmpiricalEventEngine(EventEngine):
         if not 1 <= week <= TRADE_WEEKS:
             return []
         model = self.params["trades"]
-        count = rng.poisson(model["per_season"] * model["week_share"][week - 1])
+        return self._roll(league, model["per_season"] * model["week_share"][week - 1],
+                          rng)
+
+    def roll_offseason_trades(self, league, rng):
+        """Player-for-player deals between seasons, by the same rules."""
+        return self._roll(league, self.params["trades"]["per_offseason"], rng)
+
+    def _roll(self, league, expected, rng):
+        count = rng.poisson(expected)
         events, moved = [], set()
         for _ in range(count):
             event = self._trade(league, rng, moved)
@@ -138,6 +159,8 @@ class EmpiricalEventEngine(EventEngine):
                     and player.player_id not in moved)
 
         candidates, weights = [], []
+        edges = model["load_edges"][1:-1]
+        by_position, by_load = model["position_multiplier"], model["load_multiplier"]
         for code in codes:
             team = league.teams[code]
             team_weight = aggressiveness[str(team.gm_tier)]
@@ -146,11 +169,8 @@ class EmpiricalEventEngine(EventEngine):
             for player in team.roster:
                 if not movable(player):
                     continue
-                load = int(np.searchsorted(
-                    model["load_edges"][1:-1], player.impact_rating))
-                weight = (team_weight
-                          * model["position_multiplier"][rate_bucket(player.position)]
-                          * model["load_multiplier"][load])
+                weight = (team_weight * by_position[rate_bucket(player.position)]
+                          * by_load[bisect_left(edges, player.impact_rating)])
                 if player.contract_years_left == 1:
                     weight *= model["expiring_multiplier"]
                 candidates.append((code, player))
@@ -169,13 +189,13 @@ class EmpiricalEventEngine(EventEngine):
             # The buyer sends a depth player back and keeps its starter.
             if len(group) < 2 or not healthy:
                 continue
-            best = max(p.impact_rating for p in group)
+            best = max(p.appeal for p in group)
             weight = (aggressiveness[str(team.gm_tier)]
-                      * (1 + max(0.0, player.impact_rating - best)))
+                      * (1 + max(0.0, player.appeal - best)))
             if _losing(team):
                 weight *= model["losing_buyer_multiplier"]
             buyers.append(
-                (code, min(healthy, key=lambda p: (p.impact_rating, p.player_id))))
+                (code, min(healthy, key=lambda p: (p.appeal, p.player_id))))
             weights.append(weight)
         if not buyers:
             return None
@@ -185,8 +205,12 @@ class EmpiricalEventEngine(EventEngine):
 
     # ---------------------------------------------------------- retirements
     def retirement_probability(self, position: str, age: int) -> float:
-        intercept, slope = self.params["retirements"]["curves"][rate_bucket(position)]
-        return float(1 / (1 + np.exp(-(intercept + slope * age))))
+        chance = self._retirement_chances.get((position, age))
+        if chance is None:
+            intercept, slope = self.params["retirements"]["curves"][rate_bucket(position)]
+            chance = float(1 / (1 + np.exp(-(intercept + slope * age))))
+            self._retirement_chances[position, age] = chance
+        return chance
 
     def roll_retirements(self, league, is_offseason, rng):
         """Full curve in the offseason; a rare trickle on in-season Tuesdays."""

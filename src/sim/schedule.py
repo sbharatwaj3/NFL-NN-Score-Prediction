@@ -1,6 +1,7 @@
 """Regular-season schedules (real or generated) and the playoff bracket."""
 
 from datetime import date, timedelta
+from functools import lru_cache
 from pathlib import Path
 
 import pandas as pd
@@ -23,6 +24,14 @@ def _game(season, week, day, home, away, **extra):
                 home, away, **extra)
 
 
+@lru_cache(maxsize=4)
+def _schedule_table(path, modified):
+    """``modified`` is the file's timestamp, so a new download is read again."""
+    return pd.read_parquet(path, columns=[
+        "game_id", "season", "game_type", "week", "gameday", "weekday",
+        "home_team", "away_team", "location"])
+
+
 def load_real_schedule(season, path=SCHEDULES) -> list:
     """The actual regular-season matchups and days, without results.
 
@@ -30,9 +39,7 @@ def load_real_schedule(season, path=SCHEDULES) -> list:
     """
     if not Path(path).exists():
         return []
-    frame = pd.read_parquet(path, columns=[
-        "game_id", "season", "game_type", "week", "gameday", "weekday",
-        "home_team", "away_team", "location"])
+    frame = _schedule_table(path, Path(path).stat().st_mtime_ns)
     frame = frame[(frame["season"] == season) & (frame["game_type"] == "REG")]
     if frame.empty:
         return []

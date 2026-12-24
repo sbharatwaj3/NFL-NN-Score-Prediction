@@ -94,15 +94,19 @@ def test_a_game_and_its_future_never_reach_its_own_row(table, inputs):
                          zip(frame["season"], frame["week"])])
 
     snaps, passing = keep(inputs["snaps"]).copy(), inputs["passing"].copy()
+    played = inputs["played"].copy()
+    played.loc[later(played), "value"] += 5.0
     changed = later(snaps)
     snaps.loc[changed, ["offense_pct", "defense_pct", "st_pct"]] = (
         1 - snaps.loc[changed, ["offense_pct", "defense_pct", "st_pct"]])
     passing.loc[later(passing), "epa"] += 500.0
     common = dict(schedules=keep(inputs["schedules"]), rosters=keep(inputs["rosters"]),
-                  injuries=keep(inputs["injuries"]))
+                  injuries=keep(inputs["injuries"]), outlook=inputs["outlook"])
     before = rs.build_roster_strength(
-        **common, snaps=keep(inputs["snaps"]), passing=inputs["passing"])
-    after = rs.build_roster_strength(**common, snaps=snaps, passing=passing)
+        **common, snaps=keep(inputs["snaps"]), passing=inputs["passing"],
+        played=inputs["played"])
+    after = rs.build_roster_strength(**common, snaps=snaps, passing=passing,
+                                     played=played)
     upto = np.array([(s, w) <= cutoff for s, w in
                      zip(before["season"], before["week"])])
     pd.testing.assert_frame_equal(before[upto], after[upto])

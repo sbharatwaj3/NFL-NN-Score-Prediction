@@ -7,13 +7,20 @@ One row per team per completed game:
                    EPA per dropback (0 when the usual starter plays).
 * ``off_missing``  share of the best non-quarterback offence that is unavailable.
 * ``def_missing``  the same for the defence.
+* ``qb_value``     how good today's starting quarterback looks (player_value.py).
+* ``skill_value``, ``line_value``, ``front_value``, ``secondary_value``
+                   the same, averaged over the best lineup available today.
+
+A player's value going into a game blends his preseason outlook
+(player_outlook.py) with how he has played in this season's earlier games.
 
 Everything is known before kickoff. A player's importance and a quarterback's
 value come from earlier games only; the roster status, the injury report and the
 announced starting quarterback are published before the game. Snap counts of the
 game itself are never used for its own row.
 
-Usage (from the repo root, after clean_and_engineer.py and rookie_impact.py):
+Usage (from the repo root, after clean_and_engineer.py, rookie_impact.py and
+player_outlook.py):
     python src/data/roster_strength.py
 """
 
@@ -29,7 +36,9 @@ import pandas as pd
 
 from src.data.clean_and_engineer import completed_games
 from src.data.constants import GAME_ID, SEASON, TEAM, TEAM_MAP, WEEK
-from src.sim.models import IMPACT_PRIOR_GAMES, POSITION_GROUPS, lineup_missing
+from src.data.player_outlook import GAMES, OUTLOOK
+from src.sim.models import (IMPACT_PRIOR_GAMES, POSITION_GROUPS, UNKNOWN_VALUE,
+                            lineup_missing, lineup_values, value_estimate)
 from src.sim.seeder import (RAW, UNDRAFTED_IMPACT, UNKNOWN_VETERAN_IMPACT,
                             _rookie_impacts, _snap_table, snap_impact)
 
@@ -111,6 +120,13 @@ def quarterback_features(games, history, unavailable) -> pd.DataFrame:
     return pd.DataFrame(rows, columns=[GAME_ID, TEAM, "qb_out", "qb_delta"])
 
 
+def with_pfr_ids(rosters) -> pd.DataFrame:
+    """Fill in missing ``pfr_id``: an ID mapping, so any season may supply it."""
+    ids = (rosters.dropna(subset=["gsis_id", "pfr_id"])
+           .drop_duplicates("gsis_id").set_index("gsis_id")["pfr_id"])
+    return rosters.assign(pfr_id=rosters["pfr_id"].fillna(rosters["gsis_id"].map(ids)))
+
+
 def preseason_impacts(season, rows) -> pd.Series:
     """The rating the simulator starts each player from."""
     prior = rows["pfr_id"].map(snap_impact(_snap_table(season), season)["impact"])
@@ -144,6 +160,28 @@ def player_impacts(season, rosters, snaps) -> pd.DataFrame:
     rows["impact"] = ((lookup(total) + IMPACT_PRIOR_GAMES * prior.to_numpy(float))
                       / (lookup(count) + IMPACT_PRIOR_GAMES))
     return rows
+
+
+def add_player_values(rows, outlook, played) -> pd.DataFrame:
+    """Each roster row's ``value`` from the outlook and strictly earlier games.
+
+    ``played`` is ``player_value.game_values``. Unknown players count as poor.
+    """
+    season = rows[SEASON].iloc[0]
+    before = outlook[outlook[SEASON] == season].set_index("gsis_id")["expected"]
+    played = played[played[SEASON] == season]
+    played = played.assign(total=played["value"] * played["weight"])
+    weeks = range(1, int(rows[WEEK].max()) + 1)
+    sums = {}
+    for name in ("total", "weight"):
+        table = played.pivot_table(index="gsis_id", columns=WEEK, values=name,
+                                   aggfunc="sum").reindex(columns=weeks).fillna(0)
+        # Column w: totals over weeks before w.
+        table = table.cumsum(axis=1).shift(1, axis=1).fillna(0)
+        keys = pd.MultiIndex.from_arrays([rows["gsis_id"], rows[WEEK]])
+        sums[name] = table.stack().reindex(keys).fillna(0).to_numpy(float)
+    prior = rows["gsis_id"].map(before).fillna(UNKNOWN_VALUE).to_numpy(float)
+    return rows.assign(value=value_estimate(prior, sums["total"], sums["weight"]))
 
 
 def add_availability(rows, injuries, snaps) -> pd.DataFrame:
@@ -185,7 +223,8 @@ def passing_games(pbp, schedules) -> pd.DataFrame:
     return totals.merge(schedules[[GAME_ID, SEASON, WEEK]], on=GAME_ID)
 
 
-def build_roster_strength(schedules, rosters, injuries, snaps, passing) -> pd.DataFrame:
+def build_roster_strength(schedules, rosters, injuries, snaps, passing, outlook,
+                          played) -> pd.DataFrame:
     rosters = rosters.assign(**{TEAM: rosters[TEAM].replace(TEAM_MAP)})
     snaps = snaps.assign(
         **{TEAM: snaps[TEAM].replace(TEAM_MAP)},
@@ -199,15 +238,22 @@ def build_roster_strength(schedules, rosters, injuries, snaps, passing) -> pd.Da
         lambda p: POSITION_GROUPS.get(p, p))
 
     games = team_games(schedules)
-    lineups, absent = {}, {}
+    lineups, absent, values = {}, {}, {}
+    starter = dict(zip(zip(games[SEASON], games[WEEK], games[TEAM]), games["qb_id"]))
     for season in sorted(games[SEASON].unique()):
         rows = add_availability(
-            player_impacts(season, rosters, snaps), injuries, snaps)
+            add_player_values(player_impacts(season, rosters, snaps), outlook, played),
+            injuries, snaps)
         for (week, team), squad in rows.groupby([WEEK, TEAM]):
             key = season, week, team
             players = list(zip(squad["group"], squad["impact"], squad["available"]))
             lineups[key] = (lineup_missing(players, "offense"),
                             lineup_missing(players, "defense"))
+            passer = squad.loc[squad["gsis_id"] == starter.get(key), "value"]
+            values[key] = {
+                "qb_value": passer.iloc[0] if len(passer) else UNKNOWN_VALUE,
+                **lineup_values(zip(squad["group"], squad["impact"],
+                                    squad["available"], squad["value"]))}
             absent[key] = set(squad.loc[~squad["available"], "gsis_id"].dropna())
 
     out = games.merge(quarterback_features(
@@ -219,6 +265,9 @@ def build_roster_strength(schedules, rosters, injuries, snaps, passing) -> pd.Da
         raise ValueError(f"no roster for {len(missing)} team games, e.g. {missing[:3]}")
     out["off_missing"] = [lineups[key][0] for key in keys]
     out["def_missing"] = [lineups[key][1] for key in keys]
+    for name in ("qb_value", "skill_value", "line_value", "front_value",
+                 "secondary_value"):
+        out[name] = [values[key][name] for key in keys]
     if out.isna().any().any():
         raise ValueError("unexpected missing values")
     return out.drop(columns="qb_id").sort_values(
@@ -240,6 +289,8 @@ def load_inputs(raw=RAW) -> dict:
         "injuries": pd.read_parquet(raw / "injuries.parquet"),
         "snaps": pd.read_parquet(raw / "snap_counts.parquet"),
         "passing": passing_games(pbp, dates),
+        "outlook": pd.read_parquet(OUTLOOK),
+        "played": pd.read_parquet(GAMES),
     }
 
 
