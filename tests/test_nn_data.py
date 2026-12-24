@@ -160,7 +160,7 @@ def test_no_input_changes_when_the_future_changes(master):
 def test_matchup_features_by_hand():
     def side(base, rest):
         return {**{stat: base for stat in prep.STEADY},
-                **{stat: 0.0 for stat in prep.ROSTER_FEATURES},
+                **{stat: 0.0 for stat in prep.ROSTER_FEATURES + prep.CHANGES},
                 "ppg": base * 10, "papg": base * 20, "rest": rest}
 
     out = prep.matchup_features(side(1.0, 4), side(2.0, 20), wind=10.0, is_dome=0)

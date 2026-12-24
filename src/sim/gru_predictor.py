@@ -8,10 +8,11 @@ Each ``Team.history`` holds its last games in the model's per-game features.
 the engine adds every simulated game through ``record_result``. A team with
 fewer games than the sequence length is padded with zeros, as in training.
 
-Injuries are learned: before each game the current roster is turned into the same
-``qb_out``, ``qb_delta``, ``off_missing`` and ``def_missing`` inputs that
-``src/data/roster_strength.py`` computes for real games, and the pace, matchup
-and rest inputs come from the team's current stats.
+Rosters are learned: before each game the current roster is turned into the same
+inputs that ``src/data/roster_strength.py`` computes for real games. They say who
+is missing and how good the available lineup looks, so injuries, trades, drafts and
+aging all reach the score. The pace, matchup and rest inputs come from the team's
+current stats.
 
 Two things are still handled by rule:
 * ``scoring_anchor`` (see ``__init__``) can hold the league at the training
@@ -38,24 +39,33 @@ from src.data.roster_strength import QB_VALUES
 from src.model.extract_targets import BOX_STATS, POST_STATS
 from src.model.gru_model import load_checkpoint
 from src.model.prepare_nn_data import (
-    DIFFERENTIALS, MASTER, PREGAME, SCALERS, SCHEMA, STEADY, TEAM_FEATURES,
+    CHANGE_GAMES, DIFFERENTIALS, MASTER, PREGAME, SCALERS, SCHEMA, STEADY,
+    TEAM_FEATURES, VALUES,
     build_team_log, matchup_features, steady)
+from src.model.stacked_inference import StackedModel
 from src.model.train import CHECKPOINT
+from src.sim.models import UNKNOWN_VALUE, lineup_report
 from src.sim.predictor import ScorePredictor
 
 OVERTIME_CHANCE = 0.94  # share of level games that overtime settles
 REST_DAYS = 7
+VALUE_COLUMNS = [TEAM_FEATURES.index(f"pre_{name}") for name in VALUES]
 ANCHOR_WINDOW = 256  # recorded games the scoring level is averaged over
 ANCHOR_PRIOR = 32  # games' worth of "no offset needed" to start from
 
 
 class GRUScorePredictor(ScorePredictor):
     def __init__(self, checkpoint=CHECKPOINT, scalers=SCALERS, schema=SCHEMA,
-                 noise_scale=1.0, scoring_anchor=True, league=None):
-        """``league``, if given, is passed to ``seed_history``."""
+                 noise_scale=1.0, scoring_anchor=True, league=None,
+                 fast=False):
+        """``league``, if given, is passed to ``seed_history``.
+
+        ``fast`` runs the same weights through ``StackedModel``, for bulk runs.
+        """
         if not Path(checkpoint).exists():
             raise FileNotFoundError(f"{checkpoint}: run src/model/train.py first")
         self.model, saved = load_checkpoint(checkpoint)
+        self._stacked = StackedModel(self.model) if fast else None
         self.schema = json.loads(Path(schema).read_text(encoding="utf-8"))
         for key in ("seq_len", "team_features", "context_features",
                     "score_targets", "box_targets"):
@@ -85,6 +95,7 @@ class GRUScorePredictor(ScorePredictor):
         # What a change of quarterback usually costs, for players with no record.
         self._usual_qb_delta = float(saved["usual_qb_delta"])
         self._qb_values = {}
+        self._lineups = {}  # team -> roster inputs of the game being predicted
         self._pending = {}  # (home, away) -> (box, level) predicted for that game
         # Mean points per team the model was trained on.
         self._anchor = (float(self._scale["score"][0].mean())
@@ -95,18 +106,22 @@ class GRUScorePredictor(ScorePredictor):
 
     # -- history --------------------------------------------------------------
 
-    def seed_history(self, league, master_path=MASTER):
-        """Give every team its real games from seasons before ``league.season``."""
+    def seed_history(self, league, master_path=MASTER, before=None):
+        """Give every team its real games from seasons before ``before``.
+
+        That is ``league.season`` unless given.
+        """
+        before = league.season if before is None else before
         self._levels.clear()
         self._pending.clear()
         master = pd.read_parquet(master_path)
-        log = build_team_log(master[master["season"] < league.season])
+        log = build_team_log(master[master["season"] < before])
         for code, team in league.teams.items():
             past = log[log["team"] == code].tail(self.seq_len)
             team.history = [(None, row) for row in
                             past[TEAM_FEATURES].to_numpy(float)]
         values = pd.read_parquet(QB_VALUES)
-        values = values[values["season"] < league.season]
+        values = values[values["season"] < before]
         self._qb_values = values.sort_values(["season", "week"]).groupby(
             "passer_id")["value_after"].last().to_dict()
 
@@ -116,6 +131,7 @@ class GRUScorePredictor(ScorePredictor):
         Call it before the teams' rolling stats take the game in.
         """
         pending = self._pending.pop((home.team, away.team), None)
+        predicted = pending is not None
         if pending is None:
             expected, level = self._expected(home, away, context)
             pending = self._finish_box(
@@ -136,7 +152,9 @@ class GRUScorePredictor(ScorePredictor):
             rest = context.get("home_rest" if is_home else "away_rest", REST_DAYS)
             if "home_rest" not in context and games_played and week is not None and last is not None and week > last:
                 rest = REST_DAYS * (week - last)
-            lineup = self._roster_features(team)
+            # Nothing changes between the prediction and the result.
+            lineup = self._lineups.pop(team.team, None) if predicted else None
+            lineup = lineup or self._roster_features(team)
             pregame = [*(self._stat(team, name) for name in PREGAME),
                        *(lineup[name] for name in ROSTER_FEATURES)]
             row = np.concatenate(
@@ -163,8 +181,8 @@ class GRUScorePredictor(ScorePredictor):
             delta = (self._usual_qb_delta if None in known
                      else known[0] - known[1])
         return {"qb_out": float(changed), "qb_delta": delta,
-                "off_missing": team.lineup_missing("offense"),
-                "def_missing": team.lineup_missing("defense")}
+                "qb_value": starter.season_value if starter else UNKNOWN_VALUE,
+                **lineup_report(team.roster)}
 
     def _matchup_side(self, team, rest) -> dict:
         """One team's inputs to ``matchup_features``."""
@@ -173,7 +191,13 @@ class GRUScorePredictor(ScorePredictor):
         for name in STEADY:
             value = self._stat(team, name)
             side[name] = steady(value, team.preseason_stats.get(name, value), games)
-        return {**side, **self._roster_features(team), "rest": rest}
+        lineup = self._lineups[team.team] = self._roster_features(team)
+        side.update(lineup, rest=rest)
+        recent = [row[VALUE_COLUMNS] for _, row in team.history[-CHANGE_GAMES:]]
+        for name, before in zip(VALUES, np.mean(recent, axis=0) if recent
+                                else [None] * len(VALUES)):
+            side[f"{name}_change"] = 0.0 if before is None else side[name] - before
+        return side
 
     def _sequence(self, team) -> np.ndarray:
         """(seq_len, features), scaled, oldest first, zeros on the left."""
@@ -223,8 +247,12 @@ class GRUScorePredictor(ScorePredictor):
     @torch.no_grad()
     def _model_output(self, home, away, context) -> np.ndarray:
         """12 values in real units: home, away, then the ten box stats."""
-        score, box = self.model(*self.build_inputs(home, away, context))
-        scaled = torch.cat([score, box], dim=1)[0].double().numpy()
+        if self._stacked is not None:
+            scaled = self._stacked(self._sequence(home), self._sequence(away),
+                                   self._context_vector(home, away, context))
+        else:
+            score, box = self.model(*self.build_inputs(home, away, context))
+            scaled = torch.cat([score, box], dim=1)[0].double().numpy()
         return scaled * self._std + self._mean
 
     def _offset(self) -> float:

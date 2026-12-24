@@ -8,6 +8,10 @@ much as most ideas do. "Loss" is the Huber loss on scaled home and away scores
 Usage (from the repo root, after prepare_nn_data.py):
     python src/model/experiments.py [--seeds 3] [--workers 6]
     python src/model/experiments.py --confirm    # finalists, five unused seeds
+    python src/model/experiments.py --roster     # Phase 4C: roster-quality inputs
+
+The first two rounds were run on Phase 3.5's inputs, so their saved rows cannot be
+reproduced with today's; ``--roster`` writes phase4c_experiments.json instead.
 
 The two "phase3" rows need Phase 3's own inputs in data/processed/phase3/ and are
 skipped without them.
@@ -34,7 +38,8 @@ from src.model.prepare_nn_data import PROCESSED, SPLITS
 from src.model.train import HUBER, fit, predict
 
 OUTPUT = PROCESSED / "phase3_5_experiments.json"
-PHASE3_SPLITS = PROCESSED / "phase3" / "nn_splits.pt"
+OLD_SPLITS = {"phase3": PROCESSED / "phase3" / "nn_splits.pt",
+              "phase3_5": PROCESSED / "phase3_5_splits.pt"}
 RIDGE_ALPHAS = (30, 100, 300, 1000, 3000)
 
 PHASE3 = dict(hidden_dim=128, dropout=0.2, lr=1e-3, weight_decay=1e-2,
@@ -68,14 +73,20 @@ CONFIRM = [
      dict(MARGIN_TOTAL, hidden_dim=96, dropout=0.4)),
     ("6 confirm", "hidden 64 + margin/total, Phase 3 features", "phase3", MARGIN_TOTAL),
 ]
+# Phase 4C: does knowing how good the players are help? Same network, same seeds.
+ROSTER = [
+    ("7 roster", "Phase 3.5 inputs", "phase3_5", MARGIN_TOTAL),
+    ("7 roster", "+ roster quality", "new", MARGIN_TOTAL),
+    ("7 roster", "+ roster quality, dropout 0.45", "new", dict(MARGIN_TOTAL, dropout=0.45)),
+]
+ROSTER_OUTPUT = PROCESSED / "phase4c_experiments.json"
 CONFIRM_SEEDS = (10, 11, 12, 13, 14)
 CONFIRM_RIDGE = 1000
 
 
 def load_splits(which) -> dict:
     """Train and validation only."""
-    splits = torch.load(PHASE3_SPLITS if which == "phase3" else SPLITS,
-                        weights_only=True)
+    splits = torch.load(OLD_SPLITS.get(which, SPLITS), weights_only=True)
     return {name: splits[name] for name in ("train", "val")}
 
 
@@ -132,12 +143,17 @@ def main():
     parser.add_argument("--workers", type=int, default=6)
     parser.add_argument("--confirm", action="store_true",
                         help="run the finalists and add them to the results")
-    parser.add_argument("--output", type=Path, default=OUTPUT)
+    parser.add_argument("--roster", action="store_true",
+                        help="run the Phase 4C comparison instead")
+    parser.add_argument("--output", type=Path, default=None)
     args = parser.parse_args()
+    args.output = args.output or (ROSTER_OUTPUT if args.roster else OUTPUT)
+    chosen = ROSTER if args.roster else CONFIRM if args.confirm else RUNS
+    args.confirm = args.confirm or args.roster
     started = time.time()
     seeds = CONFIRM_SEEDS if args.confirm else range(args.seeds)
-    plan = [run for run in (CONFIRM if args.confirm else RUNS)
-            if run[2] != "phase3" or PHASE3_SPLITS.exists()]
+    plan = [run for run in chosen
+            if run[2] not in OLD_SPLITS or OLD_SPLITS[run[2]].exists()]
     jobs = [(i, seed, *plan[i][2:]) for seed in seeds for i in range(len(plan))]
     tabular = ([f"ridge {CONFIRM_RIDGE}"] if args.confirm else
                [f"ridge {a}" for a in RIDGE_ALPHAS] + ["gradient boosting"])
@@ -171,7 +187,7 @@ def main():
                      key=lambda n: sum(summarise(*flat[n], new)[k]
                                        for k in ("score_loss", "box_loss")))
     inputs = {idea: which for _, idea, which, _ in plan}
-    networks = [r for r in rows if r["experiment"][0] in "236"
+    networks = [r for r in rows if r["experiment"][0] in "2367"
                 and inputs[r["idea"]] == "new"]
     networks.sort(key=lambda r: r["seed_average"]["score_loss"]
                   + r["seed_average"]["box_loss"])
@@ -179,7 +195,7 @@ def main():
         for weight in (0.25, 0.5, 0.75):
             blend = tuple((1 - weight) * means[row["idea"]][p]
                           + weight * flat[best_ridge][p] for p in (0, 1))
-            add("6 confirm" if args.confirm else "5 ensemble", f"{row['idea']} (seed avg) + {weight:g} x {best_ridge}",
+            add(plan[0][0] if args.confirm else "5 ensemble", f"{row['idea']} (seed avg) + {weight:g} x {best_ridge}",
                 [blend])
 
     result = {"split": "2023 validation", "rows": [], "parameters": {}}

@@ -82,9 +82,19 @@ one row per completed game:
 .venv\Scripts\python src/data/rookie_impact.py
 ```
 
-**5b. Work out who is available for each game** (roster status, injury report,
-announced quarterback and earlier snap counts) into
-`data/processed/roster_strength.parquet`:
+**5a. Rate every player and fit the impact buckets.** This measures how well each
+player performed in each game, then fits the chance of a very negative, negative,
+neutral, positive or very positive season from his impact rating, past form, age,
+contract, team changes and missed games. It writes `player_game_values.parquet`,
+`player_outlook.parquet` and `player_outlook.json`:
+
+```powershell
+.venv\Scripts\python src/data/player_outlook.py
+```
+
+**5b. Work out who is available for each game, and how good they are** (roster
+status, injury report, announced quarterback, earlier snap counts and the ratings
+above) into `data/processed/roster_strength.parquet`:
 
 ```powershell
 .venv\Scripts\python src/data/roster_strength.py
@@ -147,14 +157,10 @@ regression. This writes `models/gru_best.pt` and
 ```
 
 The settings were chosen on 2023 by the experiments below, which write
-`data/processed/phase3_5_experiments.json`. Re-running them is optional:
+`data/processed/phase4c_experiments.json`. Re-running them is optional:
 
 ```powershell
-.venv\Scripts\python src/model/experiments.py
-```
-
-```powershell
-.venv\Scripts\python src/model/experiments.py --confirm
+.venv\Scripts\python src/model/experiments.py --roster
 ```
 
 **11. Benchmark it** on the held-out 2024-2025 seasons, next to Phase 3, Vegas and
@@ -192,7 +198,36 @@ some_file.json` to try things out:
 .venv\Scripts\python src/sim/plot_phase4a.py
 ```
 
-**15. Verify everything.** All tests should pass:
+**15. Forecast 2027-2029** from 1,000 simulations, writing
+`data/processed/phase4b_forecast_3yr.json` and
+`reports/phase4b/forecast_3yr_summary.csv`. Then run the ten-year stress test
+(100 simulations, `data/processed/phase4b_drift_10yr.json`) and draw the charts in
+`reports/phase4b/`:
+
+```powershell
+.venv\Scripts\python src/sim/run_forecast_3yr.py
+```
+
+```powershell
+.venv\Scripts\python src/sim/run_drift_10yr.py
+```
+
+```powershell
+.venv\Scripts\python src/sim/plot_phase4b.py
+```
+
+Both start from the real end of 2025 and simulate 2026 first without reporting it.
+`--n-sims`, `--workers` and `--base-seed` change the run; the number of workers
+never changes the result. Try `--n-sims 14` first to see how long yours takes.
+
+To see how many wins each factor is worth (quarterback, lineup, aging, trades,
+draft, injuries, owner, GM, coach and weather), before drawing the charts:
+
+```powershell
+.venv\Scripts\python src/sim/impact_check.py
+```
+
+**16. Verify everything.** All tests should pass:
 
 ```powershell
 .venv\Scripts\python -m pytest -v
@@ -240,19 +275,22 @@ train_loader, val_loader, test_loader, scalers, schema = get_dataloaders(
 ## Simulating with the GRU
 
 ```python
+from src.sim.development import PlayerDevelopment
 from src.sim.gru_predictor import GRUScorePredictor
 
 predictor = GRUScorePredictor(league=league)  # loads real history before league.season
 sim = SeasonSimulator(league, rng, events=EmpiricalEventEngine.from_file(),
-                      predictor=predictor)
+                      predictor=predictor,
+                      development=PlayerDevelopment.from_file())
 
 home, away, box = predictor.predict_game_with_box(
     league.teams["KC"], league.teams["BUF"], {}, rng)
 ```
 
 - Use one predictor per simulated league: it keeps the league scoring level.
-- Injuries are learned: the current roster becomes the same inputs the model was
-  trained on. Neutral sites are handled by rule. See the notes at the top of
+- Rosters are learned: who is available and how good they are become the same
+  inputs the model was trained on, so injuries, trades, drafts and aging reach the
+  score. Without `development`, players never get better or worse. Neutral sites are handled by rule. See the notes at the top of
   [gru_predictor.py](src/sim/gru_predictor.py).
 - The model was trained on 2015-2022, so backtests of those seasons are not
   out of sample.
@@ -275,6 +313,6 @@ such as `7`, to replay the same league. The keys are listed on screen.
 
 ## Troubleshooting
 
-- **Tests fail with `FileNotFoundError`:** run steps 1 to 11 first.
+- **Tests fail with `FileNotFoundError`:** run steps 1 to 15 first.
 - **`ModuleNotFoundError`:** use the `.venv` Python shown above, not your system
   Python.

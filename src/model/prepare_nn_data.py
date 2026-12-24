@@ -68,8 +68,14 @@ STEADY = ["ppg", "papg", "pass_epa", "rush_epa", "def_pass_epa_allowed",
           "def_rush_epa_allowed", "plays_per_game", "pass_rate", "yards_per_play"]
 SHORT_WEEK_DAYS = 5  # a Sunday to Thursday turnaround is 4
 REST_RANGE = (4, 14)
+VALUES = ["qb_value", "skill_value", "line_value", "front_value", "secondary_value"]
+CHANGE_GAMES = 8
+# Today's lineup against the ones behind the team's recent results: a trade, a new
+# quarterback or an injury shows here before it can show in any rolling stat.
+CHANGES = [f"{name}_change" for name in VALUES]
 MATCHUP_DERIVED = [
-    *(f"{side}_{stat}" for side in ("home", "away") for stat in ROSTER_FEATURES),
+    *(f"{side}_{stat}" for side in ("home", "away")
+      for stat in ROSTER_FEATURES + CHANGES),
     *(f"{side}_{stat}" for side in ("home", "away")
       for stat in ("rest_days", "short_week", "points_matchup", "pass_matchup",
                    "rush_matchup", "yards_per_play_steady")),
@@ -91,15 +97,16 @@ def steady(value, preseason, games_played):
 def matchup_features(home, away, wind, is_dome) -> dict:
     """``MATCHUP_DERIVED`` by name, from numbers or from whole columns.
 
-    ``home`` and ``away`` map each ``ROSTER_FEATURES`` name, each ``STEADY`` name
-    (already shrunk) and ``rest`` to its value. The simulator calls this too.
+    ``home`` and ``away`` map each ``ROSTER_FEATURES`` and ``CHANGES`` name, each
+    ``STEADY`` name (already shrunk) and ``rest`` to its value. The simulator calls
+    this too.
 
     A defence's figures are what it ALLOWS, so an attack meets a soft defence
     when both numbers are high. They are therefore added, not subtracted.
     """
     out = {}
     for side, own, other in (("home", home, away), ("away", away, home)):
-        for stat in ROSTER_FEATURES:
+        for stat in ROSTER_FEATURES + CHANGES:
             out[f"{side}_{stat}"] = own[stat]
         out[f"{side}_rest_days"] = np.clip(own["rest"], *REST_RANGE)
         out[f"{side}_short_week"] = (own["rest"] <= SHORT_WEEK_DAYS) * 1.0
@@ -166,12 +173,20 @@ def steady_stats(log: pd.DataFrame) -> pd.DataFrame:
     return out.set_axis(STEADY, axis=1)
 
 
+def value_changes(log: pd.DataFrame) -> pd.DataFrame:
+    """``CHANGES`` for each row of the team log; 0 before a team's first game."""
+    columns = [f"pre_{name}" for name in VALUES]
+    recent = log.groupby(TEAM)[columns].transform(
+        lambda s: s.shift(1).rolling(CHANGE_GAMES, min_periods=1).mean())
+    return (log[columns] - recent).fillna(0.0).set_axis(CHANGES, axis=1)
+
+
 def build_context(master: pd.DataFrame, log: pd.DataFrame, rows: dict) -> np.ndarray:
     """``rows`` maps "home" and "away" to each game's row in ``log``."""
     differentials = pd.DataFrame({
         f"diff_{stat}": master[f"home_{stat}"] - master[f"away_{stat}"]
         for stat in DIFFERENTIALS})
-    steady_log = steady_stats(log)
+    steady_log = steady_stats(log).join(value_changes(log))
     sides = []
     for side in ("home", "away"):
         values = steady_log.iloc[rows[side]].reset_index(drop=True)

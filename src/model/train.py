@@ -35,9 +35,9 @@ ROOT = Path(__file__).resolve().parents[2]
 CHECKPOINT = ROOT / "models" / "gru_best.pt"
 HISTORY = PROCESSED / "training_history.json"
 
-# The winner of experiments.py on 2023.
-FINAL = dict(params=dict(margin_total=True), seeds=[10, 11, 12, 13, 14],
-             linear_weight=0.25, linear_alpha=1000.0)
+# The winner of ``experiments.py --roster`` on 2023.
+FINAL = dict(params=dict(margin_total=True, dropout=0.45), seeds=[10, 11, 12, 13, 14],
+             linear_weight=0.5, linear_alpha=1000.0)
 MAX_GRAD_NORM = 1.0
 HUBER = nn.HuberLoss(delta=1.0)
 INPUTS = ("home_seq", "away_seq", "context")

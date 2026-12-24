@@ -43,7 +43,8 @@ STAFF_FEATURES = [
     "owner_tenure_seasons", "owner_games", "owner_win_pct",
 ]
 ROOKIE_FEATURES = ["rookie_picks", "rookie_proj_snaps", "rookie_proj_starters"]
-ROSTER_FEATURES = ["qb_out", "qb_delta", "off_missing", "def_missing"]
+ROSTER_FEATURES = ["qb_out", "qb_delta", "off_missing", "def_missing", "qb_value",
+                   "skill_value", "line_value", "front_value", "secondary_value"]
 TARGET_COLUMNS = ["home_score", "away_score"]
 
 

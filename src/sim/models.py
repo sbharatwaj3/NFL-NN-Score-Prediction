@@ -6,6 +6,7 @@ matching ``SimEvent``. They do NOT append to ``event_log``; the engine does.
 """
 
 from dataclasses import asdict, dataclass, field
+from functools import cached_property
 
 # team -> (conference, division), current franchise codes.
 DIVISIONS = {
@@ -37,11 +38,15 @@ STARTERS = {
     "defense": {"DL": (4, 1.0), "LB": (3, 0.8), "DB": (5, 0.9)},
 }
 IMPACT_PRIOR_GAMES = 4  # weight of the preseason rating against this season's snaps
+FORM_PRIOR_GAMES = 8  # games of average play assumed before anything is known
+OUTLOOK_GAMES = 12  # games of play that weigh as much as the preseason outlook
+UNKNOWN_VALUE = -0.7  # of a player with no outlook, about a fringe one's
+APPEAL_OF_VALUE = 0.15
 INJURY_STATUSES = ("Healthy", "Questionable", "Out", "IR")
 IR_WEEKS = 8  # injuries at least this long go on injured reserve
 
 
-@dataclass
+@dataclass(eq=False)  # a player is only equal to himself; much faster to look up
 class Player:
     player_id: str
     name: str
@@ -56,8 +61,23 @@ class Player:
     injured_in_game: bool = False
     snap_total: float = 0.0  # snap shares added up over this season's games
     snap_games: int = 0
+    # How well he plays, on the scale of player_value.py; see development.py.
+    outlook: float = UNKNOWN_VALUE  # expected before the season
+    season_value: float = UNKNOWN_VALUE  # how he really plays this season
+    bucket: str = "neutral"
+    value_total: float = 0.0  # season_value times games, over the games played
+    value_games: float = 0.0
+    form_total: float = 0.0  # the same over earlier seasons, recent ones more
+    form_games: float = 0.0
+    cap_share: float = 0.0  # yearly pay as a share of the salary cap
+    rookie_deal: bool = False
+    new_deal: bool = True  # signed since ``cap_share`` was last worked out
+    missed: float = 0.0  # share of last season's games missed
+    last_team: str | None = None
+    new_team: bool = False
+    traded: bool = False
 
-    @property
+    @cached_property  # read millions of times a season; a position never changes
     def group(self) -> str:
         return POSITION_GROUPS.get(self.position, self.position)
 
@@ -66,6 +86,20 @@ class Player:
         """Impact updated with this season's snaps, as in roster_strength.py."""
         return ((IMPACT_PRIOR_GAMES * self.impact_rating + self.snap_total)
                 / (IMPACT_PRIOR_GAMES + self.snap_games))
+
+    @property
+    def form(self) -> float:
+        return self.form_total / (self.form_games + FORM_PRIOR_GAMES)
+
+    @property
+    def value(self) -> float:
+        """What he looks worth today: the outlook and this season's games."""
+        return value_estimate(self.outlook, self.value_total, self.value_games)
+
+    @property
+    def appeal(self) -> float:
+        """What a team signs or keeps a player for: his role and his play."""
+        return self.impact_rating + APPEAL_OF_VALUE * self.value
 
     @property
     def available(self) -> bool:
@@ -80,6 +114,80 @@ def starter_value(players, side: str) -> float:
                       reverse=True)[:slots]
         total += weight * sum(best)
     return total
+
+
+# unit -> {group: (starter slots, weight of each slot)}, for how good a lineup is
+UNITS = {
+    "skill": {"RB": (1, 0.8), "WR": (3, 1.0), "TE": (1, 0.8)},
+    "line": {"OL": (5, 1.0)},
+    "front": {"DL": (4, 1.0), "LB": (3, 0.8)},
+    "secondary": {"DB": (5, 1.0)},
+}
+VACANT_VALUE = -1.0  # a slot nobody is left to fill
+
+
+def lineup_report(roster) -> dict:
+    """``lineup_missing`` and ``lineup_values`` of a roster in one pass.
+
+    Uses how the players really perform (``season_value``), because this decides
+    games. What the league believes about them (``value``) decides who is signed
+    and traded.
+    """
+    charts = {}
+    for p in roster:
+        chart = charts.get(p.group)
+        if chart is None:
+            chart = charts[p.group] = []
+        chart.append((p.current_rating, p.season_value, p.available))
+    ready = {}
+    for group, chart in charts.items():
+        chart.sort(reverse=True)
+        ready[group] = [row for row in chart if row[2]]
+    out = {}
+    for name, side in (("off_missing", "offense"), ("def_missing", "defense")):
+        full = active = 0.0
+        for group, (slots, weight) in STARTERS[side].items():
+            if group != "QB" and group in charts:
+                full += weight * sum([row[0] for row in charts[group][:slots]])
+                active += weight * sum([row[0] for row in ready[group][:slots]])
+        out[name] = 1.0 - active / full if full else 0.0
+    for unit, groups in UNITS.items():
+        total = weights = 0.0
+        for group, (slots, weight) in groups.items():
+            chart = ready.get(group, ())[:slots]
+            total += weight * (sum([row[1] for row in chart])
+                               + VACANT_VALUE * (slots - len(chart)))
+            weights += weight * slots
+        out[f"{unit}_value"] = total / weights
+    return out
+
+
+def value_estimate(outlook, total, weight):
+    """What a player looks worth after ``weight`` games adding up to ``total``."""
+    return (OUTLOOK_GAMES * outlook + total) / (OUTLOOK_GAMES + weight)
+
+
+def lineup_values(players) -> dict:
+    """Average value of the best available lineup, unit by unit.
+
+    ``players`` holds (group, impact, available, value). Impact decides who plays,
+    value how well. An injured star is replaced by the next man up, with his value.
+    The training data and the simulator both use this.
+    """
+    charts = {}
+    for group, impact, available, value in players:
+        if available:
+            charts.setdefault(group, []).append((impact, value))
+    out = {}
+    for unit, groups in UNITS.items():
+        total = weights = 0.0
+        for group, (slots, weight) in groups.items():
+            chart = sorted(charts.get(group, ()), reverse=True)[:slots]
+            total += weight * (sum(value for _, value in chart)
+                               + VACANT_VALUE * (slots - len(chart)))
+            weights += weight * slots
+        out[f"{unit}_value"] = total / weights
+    return out
 
 
 def lineup_missing(players, side: str) -> float:
@@ -133,6 +241,14 @@ class Team:
         return lineup_missing(
             [(p.group, p.current_rating, p.available) for p in self.roster], side)
 
+    def lineup_values(self) -> dict:
+        """``lineup_values`` for this roster, with the quarterback's."""
+        passer = min((p for p in self.roster if p.group == "QB" and p.available),
+                     key=lambda p: (-p.impact_rating, p.player_id), default=None)
+        return {"qb_value": passer.season_value if passer else UNKNOWN_VALUE,
+                **lineup_values((p.group, p.current_rating, p.available, p.season_value)
+                                for p in self.roster)}
+
     def record_snaps(self):
         """Give out one game's snaps: the healthy move up the depth chart.
 
@@ -145,9 +261,13 @@ class Team:
             charts.setdefault(player.group, []).append(player)
         for chart in charts.values():
             healthy = [p for p in chart if p.available]
-            for player, role in zip(healthy, chart):
+            for depth, (player, role) in enumerate(zip(healthy, chart)):
                 player.snap_total += role.impact_rating
                 player.snap_games += 1
+                # Only the quarterback who plays shows anything.
+                if player.group != "QB" or depth == 0:
+                    player.value_total += player.season_value
+                    player.value_games += 1.0
 
     def get_active_strength(self) -> dict:
         """Offense and defense of the best available lineup, 1.0 = reference."""
@@ -252,6 +372,7 @@ class LeagueState:
         if player not in roster:
             roster.append(player)
         player.contract_years_left = int(years)
+        player.new_deal = True
         return self.event(
             "SIGNING", team, f"{team} sign {player.name} ({player.position})",
             player_id=player.player_id, years=int(years), kind=kind)

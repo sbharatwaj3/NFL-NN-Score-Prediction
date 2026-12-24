@@ -111,7 +111,8 @@ def test_every_kind_of_event_is_logged_and_volumes_are_realistic(run):
     for season in range(START, START + 3):
         # Real 2021-2025 seasons averaged about 900 injuries costing a game.
         assert 600 < costly[season] < 1300
-        assert 3 < per_season[season, "TRADE"] < 40
+        # About 16 during the season and 40 between seasons, as in 2019-2023.
+        assert 30 < per_season[season, "TRADE"] < 85
         assert 100 < per_season[season, "RETIREMENT"] < 450
         assert 240 < per_season[season, "DRAFT"] < 275
     assert {e.payload["position"] for e in events if e.event_type == "DRAFT"} >= {

@@ -31,6 +31,7 @@ import pandas as pd
 
 from src.data.constants import TEAM_MAP
 from src.data.roster_strength import OUTPUT as ROSTER_STRENGTH, START_DECAY, team_games
+from src.sim.development import PlayerDevelopment
 from src.sim.engine import SeasonSimulator
 from src.sim.event_engine import PARAMS_PATH, EmpiricalEventEngine
 from src.sim.fit_event_models import load_raw, mark_injured, snaps_with_ids
@@ -186,7 +187,8 @@ def _long_run(job):
     league = seed_league(max(SEASONS))
     predictor = GRUScorePredictor(league=league, scoring_anchor=anchor)
     sim = SeasonSimulator(league, np.random.default_rng(seed),
-                          events=EmpiricalEventEngine(params), predictor=predictor)
+                          events=EmpiricalEventEngine(params), predictor=predictor,
+                          development=PlayerDevelopment.from_file())
     return [float(np.mean([(g.home_score, g.away_score) for g in r.games
                            if not g.is_playoff])) for r in sim.simulate(10)]
 
